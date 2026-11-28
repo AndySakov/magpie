@@ -18,26 +18,27 @@ describe("reconcile", () => {
     expect(reconcile(old, { mal: newer, anilist: old }, ["mal", "anilist"])).toEqual({
       pull: { from: "mal", state: newer },
       push: ["anilist"],
+      remove: [],
       state: newer
     })
   })
 
   it("writes a newer Magpie edit to every list that differs", () => {
-    expect(reconcile(newer, { mal: old }, ["mal", "anilist"])).toEqual({ pull: null, push: ["mal", "anilist"], state: newer })
+    expect(reconcile(newer, { mal: old }, ["mal", "anilist"])).toEqual({ pull: null, push: ["mal", "anilist"], remove: [], state: newer })
   })
 
   it("adds a title only a list has, and writes it to the other list", () => {
-    expect(reconcile(null, { anilist: newer }, ["anilist", "mal"])).toEqual({ pull: { from: "anilist", state: newer }, push: ["mal"], state: newer })
+    expect(reconcile(null, { anilist: newer }, ["anilist", "mal"])).toEqual({ pull: { from: "anilist", state: newer }, push: ["mal"], remove: [], state: newer })
   })
 
   it("does nothing when every copy already agrees, whichever is newest", () => {
     const sameLater = { ...newer, updatedAt: at("2024-03-01T00:00:00Z") }
-    expect(reconcile(newer, { mal: sameLater, anilist: newer }, ["mal", "anilist"])).toEqual({ pull: null, push: [], state: sameLater })
+    expect(reconcile(newer, { mal: sameLater, anilist: newer }, ["mal", "anilist"])).toEqual({ pull: null, push: [], remove: [], state: sameLater })
   })
 
   it("keeps Magpie's copy on a tie", () => {
     const other = { ...old, updatedAt: newer.updatedAt }
-    expect(reconcile(newer, { mal: other }, ["mal"])).toEqual({ pull: null, push: ["mal"], state: newer })
+    expect(reconcile(newer, { mal: other }, ["mal"])).toEqual({ pull: null, push: ["mal"], remove: [], state: newer })
   })
 
   it("treats no rating and no progress as zero", () => {
@@ -47,6 +48,19 @@ describe("reconcile", () => {
 
   it("never writes to a list the title isn't linked to", () => {
     expect(reconcile(newer, {}, []).push).toEqual([])
+  })
+
+  it("deletes a title removed in Magpie from the lists that were connected when it was removed", () => {
+    const removed = state(null, null, null, "2024-03-01T00:00:00Z")
+    const connected = { mal: at("2024-01-01T00:00:00Z"), anilist: at("2024-04-01T00:00:00Z") }
+    expect(reconcile(removed, { mal: newer, anilist: newer }, ["mal", "anilist"], connected))
+      .toEqual({ pull: null, push: [], remove: ["mal"], state: null })
+  })
+
+  it("lets a list edit made after a removal bring the title back", () => {
+    const removed = state(null, null, null, "2024-01-15T00:00:00Z")
+    expect(reconcile(removed, { mal: newer }, ["mal", "anilist"], { mal: at("2024-01-01T00:00:00Z") }))
+      .toEqual({ pull: { from: "mal", state: newer }, push: ["anilist"], remove: [], state: newer })
   })
 })
 

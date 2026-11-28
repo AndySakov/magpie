@@ -16,6 +16,8 @@ export interface RemoteEntry {
   readonly id: number
   /** The MAL id of an AniList entry, when AniList knows it. */
   readonly malId: number | null
+  /** AniList's id for the list entry, which deleting it takes. */
+  readonly entryId?: number
   readonly state: ListState
 }
 
@@ -49,6 +51,8 @@ export interface ListClient {
   list(accessToken: string, budget: Budget): Effect.Effect<ReadonlyArray<RemoteEntry>, ListError>
   /** Writes entries in order until the budget runs out. Returns how many were written. */
   push(accessToken: string, entries: ReadonlyArray<{ readonly id: number; readonly state: ListState }>, budget: Budget): Effect.Effect<number, ListError>
+  /** Deletes entries by anime id in order until the budget runs out. Returns how many were deleted. */
+  remove(accessToken: string, ids: ReadonlyArray<number>, budget: Budget): Effect.Effect<number, ListError>
 }
 
 export const stars = (score: number, scale: number) => (score > 0 ? Math.round((score / scale) * 10) / 2 : null)
@@ -101,6 +105,7 @@ export const AniListLists = Schema.Struct({
     MediaListCollection: Schema.NullOr(Schema.Struct({
       lists: Schema.Array(Schema.Struct({
         entries: Schema.Array(Schema.Struct({
+          id: Schema.optional(Schema.Number),
           mediaId: Schema.Number,
           status: Schema.NullOr(Schema.String),
           score: Schema.Number,
@@ -122,6 +127,7 @@ export const aniListEntries = (res: typeof AniListLists.Type): Array<RemoteEntry
     return [{
       id: e.mediaId,
       malId: e.media.idMal,
+      ...(e.id !== undefined ? { entryId: e.id } : {}),
       state: {
         status: ANILIST_STATUS[e.status ?? ""] ?? null,
         rating: stars(e.score, 100),
@@ -142,10 +148,13 @@ export const aniListMutation = (entries: ReadonlyArray<{ readonly id: number; re
     ).join(" ")
   } }`
 
-/** Mutations for the browser to send, each saving up to a batch of entries. */
-export const aniListWrites = (entries: ReadonlyArray<{ readonly id: number; readonly state: ListState }>) => {
+/** Mutations for the browser to send, each saving or deleting up to a batch of entries. Deletes take list entry ids. */
+export const aniListWrites = (entries: ReadonlyArray<{ readonly id: number; readonly state: ListState }>, removals: ReadonlyArray<number> = []) => {
   const out: Array<string> = []
   for (let i = 0; i < entries.length; i += ANILIST_BATCH) out.push(aniListMutation(entries.slice(i, i + ANILIST_BATCH)))
+  for (let i = 0; i < removals.length; i += ANILIST_BATCH) {
+    out.push(`mutation { ${removals.slice(i, i + ANILIST_BATCH).map((id, j) => `d${j}: DeleteMediaListEntry(id: ${id}) { deleted }`).join(" ")} }`)
+  }
   return out
 }
 
@@ -260,6 +269,19 @@ export class ListApi extends Context.Service<ListApi, {
               written++
             }
             return written
+          }),
+        remove: (token, ids, budget) =>
+          Effect.gen(function*() {
+            let removed = 0
+            for (const id of ids) {
+              if (budget.left <= 0) break
+              // Already gone from the list is as good as deleted.
+              yield* request("MAL", `${MAL_API}/anime/${id}/my_list_status`, { method: "DELETE", headers: malAuth(token) }, budget).pipe(
+                Effect.catchIf((e) => e.status === 404, () => Effect.void)
+              )
+              removed++
+            }
+            return removed
           })
       }
 
