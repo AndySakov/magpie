@@ -55,16 +55,21 @@ export class Availability extends Context.Service<Availability, {
       })
 
       const options = Effect.fn("Availability.options")(function*(userId: UserId, itemId: number) {
-        const rows = yield* sql<{ category: string; tmdb: string | null }>`
-          SELECT i.category::text AS category, x.external_id AS tmdb FROM item i
-          LEFT JOIN item_external_id x ON x.item_id = i.id AND x.source = 'tmdb_' || i.category::text
+        // Anime folded in from TMDB keeps its TMDB film or show id, so it can be looked up too.
+        const rows = yield* sql<{ media: "movie" | "tv" | null; tmdb: string | null }>`
+          SELECT substr(x.source, 6) AS media, x.external_id AS tmdb FROM item i
+          LEFT JOIN LATERAL (
+            SELECT source, external_id FROM item_external_id
+            WHERE item_id = i.id AND source IN ('tmdb_movie', 'tmdb_tv')
+            ORDER BY source = 'tmdb_' || i.category::text DESC LIMIT 1
+          ) x ON true
           WHERE i.id = ${itemId}`.pipe(Effect.orDie)
         const row = rows[0]
         if (!row) return yield* new ItemNotFound()
         const prefs = yield* users.preferences(userId).pipe(Effect.orDie)
         const region = prefs.watch.region
-        if (region === null || row.tmdb === null || (row.category !== "movie" && row.category !== "tv")) return null
-        const all = yield* tmdb.offers(row.category, row.tmdb).pipe(Effect.orDie)
+        if (region === null || row.tmdb === null || row.media === null) return null
+        const all = yield* tmdb.offers(row.media, row.tmdb).pipe(Effect.orDie)
         const here = all[region]
         const list = (xs: ReadonlyArray<ProviderEntry> | undefined) => (xs ?? []).map(fromEntry)
         const free = [...list(here?.free), ...list(here?.ads)]
