@@ -1,5 +1,6 @@
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { SqlClient } from "effect/sql"
+import { refreshAnimeIdMap } from "./animeIdMap.ts"
 import { Availability } from "./Availability.ts"
 import { EMBED_MODEL } from "./catalog.ts"
 import { Embedder } from "./Embedder.ts"
@@ -184,6 +185,11 @@ export class Daily extends Context.Service<Daily, {
           if (now.getUTCHours() === MAINTENANCE_HOUR_UTC) {
             yield* embedMissing.pipe(Effect.catchCause((c) => Effect.logError("embedding sweep failed", c)))
             yield* rankFresh.pipe(Effect.catchCause((c) => Effect.logError("ranking failed", c)))
+            yield* refreshAnimeIdMap.pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.tap((r) => (r.loaded === null ? Effect.void : Effect.log(`anime id map: loaded ${r.loaded} links`))),
+              Effect.catchCause((c) => Effect.logError("anime id map refresh failed", c))
+            )
           }
           // Search keeps adding films and shows from TMDB, some of them anime: fold those into anime before the sweep maps offers.
           yield* sql<{ merged: number; refiled: number }>`SELECT * FROM merge_anime_twins()`.pipe(
