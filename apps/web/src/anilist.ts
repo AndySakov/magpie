@@ -3,16 +3,30 @@ import { api } from "./api"
 
 // AniList blocks requests from Magpie's server, so the browser talks to AniList and hands the server what it read.
 
+const RATE_LIMIT_WAITS = 3
+const MAX_WAIT_MS = 60_000
+
+// AniList allows a few dozen requests a minute, and a first sync can send more. Its CORS headers expose the time the
+// limit resets, not Retry-After.
+const untilReset = (r: Response) => {
+  const reset = Number(r.headers.get("x-ratelimit-reset")) * 1000
+  return Number.isFinite(reset) && reset > 0 ? Math.min(Math.max(reset - Date.now(), 1000), MAX_WAIT_MS) : MAX_WAIT_MS
+}
+
 const gql = async (query: string, variables: Record<string, unknown>, token?: string): Promise<unknown> => {
   let r: Response
-  try {
-    r = await fetch(ANILIST_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ query, variables })
-    })
-  } catch {
-    throw new Error("Can't reach AniList. Check your connection and try again.")
+  for (let waits = 0;; waits++) {
+    try {
+      r = await fetch(ANILIST_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ query, variables })
+      })
+    } catch {
+      throw new Error("Can't reach AniList. Check your connection and try again.")
+    }
+    if (r.status !== 429 || waits === RATE_LIMIT_WAITS) break
+    await new Promise((done) => setTimeout(done, untilReset(r)))
   }
   return r.json().catch(() => {
     throw new Error(`AniList sent a reply Magpie can't read (HTTP ${r.status}).`)
