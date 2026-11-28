@@ -12,14 +12,19 @@ if (params) history.replaceState(null, "", "/#/imports")
 
 export type OAuthReturn =
   | { readonly provider: OAuthProvider; readonly code: string; readonly state: string }
-  | { readonly provider: "anilist"; readonly token: string; readonly expiresIn: number | null }
+  | { readonly provider: "anilist"; readonly token: string; readonly expiresIn: number | null; readonly state: string | null }
   | { readonly provider: OAuthProvider; readonly error: string }
 
 const expiresIn = Number(fragment?.get("expires_in"))
 let pending: OAuthReturn | null = provider === null || params === null
   ? null
   : fragment?.get("access_token")
-  ? { provider: "anilist", token: fragment.get("access_token")!, expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : null }
+  ? {
+    provider: "anilist",
+    token: fragment.get("access_token")!,
+    expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : null,
+    state: fragment.get("state")
+  }
   : params.get("code") && params.get("state")
     ? { provider, code: params.get("code")!, state: params.get("state")! }
     : {

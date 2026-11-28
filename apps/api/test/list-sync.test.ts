@@ -95,13 +95,13 @@ const sendToAniList = (mutation: string) => {
 }
 
 /** One sync as the web app runs it: read AniList, answer the server's request for media, send its writes to AniList. */
-const browserSync = (lists: ListSync["Service"], userId: UserId, opts?: { readonly withAniList?: boolean }) =>
+const browserSync = (lists: ListSync["Service"], userId: UserId, opts?: { readonly withAniList?: boolean; readonly extraMedia?: ReadonlyArray<unknown> }) =>
   Effect.gen(function*() {
     const anilist = opts?.withAniList === false ? undefined : aniListReply()
     let reply = yield* lists.sync(userId, { anilist })
     if (reply._tag === "ListSyncNeedsMedia") {
       lookups.push(reply.mal)
-      reply = yield* lists.sync(userId, { anilist, media: [] })
+      reply = yield* lists.sync(userId, { anilist, media: opts?.extraMedia ?? [] })
     }
     if (reply._tag !== "ListSyncDone") throw new Error("asked for media twice")
     for (const m of reply.anilistWrites) sendToAniList(m)
@@ -251,5 +251,10 @@ run("list sync", () => {
     const result = await isolated(({ lists, userId }) => browserSync(lists, userId, { withAniList: false }))
     expect(writes.anilist).toEqual([])
     expect({ ...result }).toEqual({ pulled: 1, pushed: 0, added: 0, unmatched: 1, pending: 0 })
+  })
+
+  it("ignores media the browser sends for titles the sync didn't ask about", async () => {
+    await isolated(({ lists, userId }) => browserSync(lists, userId, { extraMedia: [{ id: 424242, idMal: 434343 }, { id: 777, idMal: UNKNOWN_MAL }] }))
+    expect(enriched).toEqual([[NEW_ANILIST, 777]])
   })
 })

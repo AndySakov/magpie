@@ -39,7 +39,11 @@ const rawMedia = (reply: unknown): Map<number, unknown> => {
   const out = new Map<number, unknown>()
   const lists = (reply as { data?: { MediaListCollection?: { lists?: ReadonlyArray<{ entries?: ReadonlyArray<{ mediaId?: unknown; media?: unknown }> }> } } })
     ?.data?.MediaListCollection?.lists ?? []
-  for (const l of lists) for (const e of l.entries ?? []) if (typeof e.mediaId === "number") out.set(e.mediaId, e.media)
+  for (const l of lists) {
+    for (const e of l.entries ?? []) {
+      if (typeof e.mediaId === "number" && (e.media as { id?: unknown } | null)?.id === e.mediaId) out.set(e.mediaId, e.media)
+    }
+  }
   return out
 }
 
@@ -207,9 +211,11 @@ export class ListSync extends Context.Service<ListSync, {
         const missing = remoteEntries.filter(({ service, entry }) => itemOf(found, service, entry) === undefined && !skipped.has(`${service}:${entry.id}`))
         const missingMal = missing.filter((m) => m.service === "mal").map((m) => m.entry.id).slice(0, MAX_LOOKUP)
         if (input !== null && input.media === undefined && missingMal.length > 0) return new ListSyncNeedsMedia({ mal: missingMal })
+        // The browser's media goes into the shared catalog, so only titles this sync is missing are taken.
+        const asked = new Set<unknown>(missingMal)
         const media = [
           ...missing.filter((m) => m.service === "anilist").flatMap((m) => (aniListMedia.has(m.entry.id) ? [aniListMedia.get(m.entry.id)] : [])),
-          ...(input?.media ?? [])
+          ...(input?.media ?? []).filter((m) => asked.has((m as { idMal?: unknown } | null)?.idMal)).slice(0, MAX_LOOKUP)
         ]
         const added = media.length === 0 ? 0 : yield* enrich.persistAniList(media)
         if (added > 0) found = yield* lookup()

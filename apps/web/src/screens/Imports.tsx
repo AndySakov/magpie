@@ -160,7 +160,7 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
     else if (back?.provider === "trakt") enqueueRun("trakt", "First sync", () => api.traktCallback(back.code, back.state), refreshTrakt)
     else if (back && "token" in back) {
       enqueueSync("anilist", "First sync", async () => {
-        await finishAniList(back.token, back.expiresIn)
+        await finishAniList(back.token, back.expiresIn, back.state)
         return syncLists(await api.listStatus())
       }, refreshLists)
     } else if (back?.provider === "mal") {

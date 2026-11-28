@@ -29,24 +29,25 @@ const PENDING = "magpie:anilist-connect"
 
 export const connectAniList = async () => {
   const { url } = await api.listConnect("anilist")
+  const state = crypto.randomUUID()
   try {
-    sessionStorage.setItem(PENDING, "1")
+    sessionStorage.setItem(PENDING, state)
   } catch {
-    // Without storage the return is still accepted; this only guards against a link nobody here started.
+    throw new Error("This browser won't let Magpie remember the sign-in. Allow site storage and try again.")
   }
-  location.assign(url)
+  location.assign(`${url}&state=${state}`)
 }
 
 /** Finishes the implicit grant: AniList returned the token in the callback URL's fragment. */
-export const finishAniList = async (accessToken: string, expiresIn: number | null) => {
-  let started = true
+export const finishAniList = async (accessToken: string, expiresIn: number | null, state: string | null) => {
+  let expected: string | null = null
   try {
-    started = sessionStorage.getItem(PENDING) !== null
+    expected = sessionStorage.getItem(PENDING)
     sessionStorage.removeItem(PENDING)
   } catch {
-    // See connectAniList.
+    // Treated as a sign-in that didn't start here.
   }
-  if (!started) throw new Error("That AniList sign-in didn't start here. Connect AniList again.")
+  if (expected === null || state !== expected) throw new Error("That AniList sign-in didn't start here. Connect AniList again.")
   const me = await gql(ANILIST_QUERIES.viewer, {}, accessToken)
   const name = (me as { data?: { Viewer?: { name?: string } } }).data?.Viewer?.name
   if (!name) throw new Error(errorOf(me) ?? "AniList didn't accept the sign-in. Connect AniList again.")
