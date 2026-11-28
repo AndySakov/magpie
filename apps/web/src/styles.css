@@ -2977,3 +2977,19 @@ p {
   vertical-align: -3px;
   color: var(--cobalt);
 }
+
+.wl-seasons {
+  display: grid;
+  gap: 8px;
+}
+
+.wl-season-at {
+  font-size: 0.85rem;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.season-chip.partial {
+  border-color: var(--patch);
+  color: var(--ink);
+}

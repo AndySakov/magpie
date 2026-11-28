@@ -209,7 +209,8 @@ const WatchHandlers = HttpApiBuilder.group(
     return handlers.handleAll({
       regions: () => availability.regions,
       providers: ({ query }) => availability.providers(query.region),
-      options: ({ params }) => Effect.flatMap(Effect.service(CurrentUser), (me) => availability.options(me.id, params.itemId))
+      options: ({ params }) => Effect.flatMap(Effect.service(CurrentUser), (me) => availability.options(me.id, params.itemId)),
+      seasons: ({ params }) => availability.seasons(params.itemId)
     })
   })
 )

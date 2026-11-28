@@ -183,6 +183,7 @@ export const api = {
   regions: () => call((c) => c.watch.regions()),
   providers: (region: string) => call((c) => c.watch.providers({ query: { region } })),
   watchOptions: (itemId: ItemId) => call((c) => c.watch.options({ params: { itemId } })),
+  seasons: (itemId: ItemId) => call((c) => c.watch.seasons({ params: { itemId } })),
 
   traktStatus: () => call((c) => c.trakt.status()),
   traktConnect: () => call((c) => c.trakt.connect()),

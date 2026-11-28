@@ -330,6 +330,8 @@ export class LibraryGroup extends HttpApiGroup.make("library")
   )
   .middleware(Authentication) {}
 
+export class Season extends Schema.Class<Season>("Season")({ number: Schema.Number, episodes: Schema.Number }) {}
+
 export class WatchGroup extends HttpApiGroup.make("watch")
   .add(
     HttpApiEndpoint.get("regions", "/watch/regions", { success: Schema.Array(Region) }),
@@ -338,6 +340,12 @@ export class WatchGroup extends HttpApiGroup.make("watch")
     HttpApiEndpoint.get("options", "/items/:itemId/watch", {
       params: { itemId: Schema.NumberFromString.pipe(Schema.brand("ItemId")) },
       success: Schema.NullOr(WatchOptions),
+      error: MissingItem
+    }),
+    // A show's seasons in order, specials left out. Empty when the item has no TMDB show match.
+    HttpApiEndpoint.get("seasons", "/items/:itemId/seasons", {
+      params: { itemId: Schema.NumberFromString.pipe(Schema.brand("ItemId")) },
+      success: Schema.Array(Season),
       error: MissingItem
     })
   )

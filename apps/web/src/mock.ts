@@ -14,6 +14,7 @@ import {
   ProviderId,
   Recommendation,
   Region,
+  Season,
   ListStatus,
   ListSyncResult,
   TraktStatus,
@@ -235,6 +236,14 @@ const WatchLive = HttpApiBuilder.group(MagpieApi, "watch", (handlers) =>
       Effect.succeed([["GB", "United Kingdom"], ["KE", "Kenya"], ["NG", "Nigeria"], ["US", "United States of America"]]
         .map(([code, name]) => new Region({ code: code!, name: name! }))),
     providers: () => Effect.succeed(mockProviders),
+    // Seasons of ten episodes, the last one shorter, so a show's seasons add up to its episode count.
+    seasons: ({ params }) =>
+      Effect.sync(() => {
+        const item = byId.get(params.itemId)
+        if (!item || item.category !== "tv" || !item.lengthValue) return []
+        return Array.from({ length: Math.ceil(item.lengthValue / 10) }, (_, i) =>
+          new Season({ number: i + 1, episodes: Math.min(10, item.lengthValue! - i * 10) }))
+      }),
     options: ({ params }) =>
       Effect.sync(() => {
         const region = db.prefs.get(ME)?.watch.region ?? null

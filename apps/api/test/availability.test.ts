@@ -31,7 +31,8 @@ const fakeTmdb = Tmdb.of({
     if (failAt === `${key}#${page}`) return Effect.fail(new TmdbError({ message: "rate limited" }))
     const pages = catalogue[key] ?? [[]]
     return Effect.succeed({ totalPages: pages.length, ids: pages[page - 1] ?? [] })
-  }
+  },
+  seasons: (tmdbId: string) => Effect.succeed(tmdbId === "1396" ? [{ number: 1, episodes: 7 }, { number: 2, episodes: 13 }] : [])
 })
 
 process.loadEnvFile(fileURLToPath(new URL("../../../.env", import.meta.url)))
@@ -162,5 +163,31 @@ run("availability sweep", () => {
       return map.get(fightClub!.id)?.map((p) => [p.name, p.logoUrl])
     }))
     expect(on).toEqual([["Test Plus", null], ["Test Flix", "https://image.tmdb.org/t/p/w92/a.png"]])
+  })
+})
+
+run("seasons", () => {
+  const BREAKING_BAD = `EXISTS (SELECT 1 FROM item_external_id e WHERE e.item_id = i.id AND e.source = 'tmdb_tv' AND e.external_id = '1396')`
+  const seasonsOf = (where: string, before = "SELECT 1") =>
+    isolated(Effect.gen(function*() {
+      yield* exec((sql) => sql.unsafe(before))
+      const [row] = (yield* exec((sql) => sql.unsafe(`SELECT i.id::int AS id FROM item i WHERE ${where} LIMIT 1`))) as ReadonlyArray<{ id: number }>
+      const seasons = yield* Effect.flatMap(Effect.service(Availability), (a) => a.seasons(row!.id))
+      const [after] = (yield* exec((sql) => sql`SELECT length_value AS episodes FROM item WHERE id = ${row!.id}`)) as ReadonlyArray<{ episodes: number | null }>
+      return { seasons: seasons.map((s) => [s.number, s.episodes]), episodes: after!.episodes }
+    }))
+
+  it("lists a show's seasons from TMDB and brings the catalog's episode count up to date", async () => {
+    expect(await seasonsOf(BREAKING_BAD, `UPDATE item i SET length_value = 7 WHERE ${BREAKING_BAD}`))
+      .toEqual({ seasons: [[1, 7], [2, 13]], episodes: 20 })
+  })
+
+  it("is empty for anime, even one folded in from a TMDB show", async () => {
+    expect(await seasonsOf(BREAKING_BAD, `UPDATE item i SET category = 'anime' WHERE ${BREAKING_BAD}`))
+      .toEqual({ seasons: [], episodes: 62 })
+  })
+
+  it("is empty for a title with no TMDB show", async () => {
+    expect((await seasonsOf(`i.category = 'book'`)).seasons).toEqual([])
   })
 })

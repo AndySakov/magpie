@@ -1,4 +1,4 @@
-import { ItemNotFound, Provider, type ProviderId, Region, type UserId, type WatchSetup, WatchOptions } from "@magpie/contract"
+import { ItemNotFound, Provider, type ProviderId, Region, Season, type UserId, type WatchSetup, WatchOptions } from "@magpie/contract"
 import { Context, Effect, Layer, Result } from "effect"
 import { SqlClient } from "effect/sql"
 import { type Media, type ProviderEntry, Tmdb } from "./Tmdb.ts"
@@ -22,6 +22,8 @@ export class Availability extends Context.Service<Availability, {
   readonly regions: Effect.Effect<ReadonlyArray<Region>>
   providers(region: string): Effect.Effect<ReadonlyArray<Provider>>
   options(userId: UserId, itemId: number): Effect.Effect<WatchOptions | null, ItemNotFound>
+  /** A show's seasons from TMDB. Empty when the item has no TMDB show match. */
+  seasons(itemId: number): Effect.Effect<ReadonlyArray<Season>, ItemNotFound>
   /** Which of the user's services carry each item, from the last sweep. */
   availableOn(itemIds: ReadonlyArray<number>, watch: WatchSetup): Effect.Effect<ReadonlyMap<number, ReadonlyArray<Provider>>>
   /**
@@ -179,7 +181,27 @@ export class Availability extends Context.Service<Availability, {
         return { requests, finished }
       }, Effect.orDie)
 
-      return Availability.of({ regions, providers, options, availableOn, sweep })
+      const seasons = Effect.fn("Availability.seasons")(function*(itemId: number) {
+        // Only shows: anime folded in from TMDB keeps the whole show's id but is one season of it.
+        const rows = yield* sql<{ tmdb: string | null }>`
+          SELECT CASE WHEN i.category = 'tv' THEN
+                   (SELECT external_id FROM item_external_id WHERE item_id = i.id AND source = 'tmdb_tv' LIMIT 1)
+                 END AS tmdb
+          FROM item i WHERE i.id = ${itemId}`.pipe(Effect.orDie)
+        const row = rows[0]
+        if (!row) return yield* new ItemNotFound()
+        if (row.tmdb === null) return []
+        const seasons = yield* tmdb.seasons(row.tmdb).pipe(Effect.orDie)
+        // The catalog's episode count dates from ingest; a show that has aired more since would look finished too early.
+        const total = seasons.reduce((n, s) => n + s.episodes, 0)
+        if (total > 0) {
+          yield* sql`UPDATE item SET length_value = ${total}, length_unit = 'episodes'
+                     WHERE id = ${itemId} AND length_value IS DISTINCT FROM ${total}`.pipe(Effect.orDie)
+        }
+        return seasons.map((s) => new Season(s))
+      })
+
+      return Availability.of({ regions, providers, options, availableOn, sweep, seasons })
     })
   ).pipe(Layer.provide(Users.layer))
 }
