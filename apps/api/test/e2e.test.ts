@@ -145,7 +145,7 @@ run("magpie e2e", () => {
     await call("PUT", "/me/preferences", { body: { ...prefs, watch: { region: null, services: [], onlyMine: false } }, session: fresh })
   })
 
-  it("where to watch: live offers for a film in the user's region, nothing for anime", async () => {
+  it("where to watch: live offers in the user's region for titles TMDB knows, anime included", async () => {
     const fresh = await newUser(admin)
     const prefs = (await call("GET", "/me/preferences", { session: fresh })).body
     const { id: fightClub } = await findMovie("Fight Club", 1999)
@@ -155,8 +155,11 @@ run("magpie e2e", () => {
     expect(status).toBe(200)
     expect(body.region).toBe("US")
     expect(body.link).toBe("https://www.themoviedb.org/movie/550-fight-club/watch?locale=US")
-    const anime = await call("GET", "/search?q=cowboy%20bebop&category=anime", { session: fresh })
-    expect((await call("GET", `/items/${anime.body[0].id}/watch`, { session: fresh })).body).toBeNull()
+    const anime = async (q: string) =>
+      (await call("GET", `/search?q=${encodeURIComponent(q)}&category=anime`, { session: fresh })).body.find((i: { title: string }) => i.title === q).id
+    const bebop = await call("GET", `/items/${await anime("Cowboy Bebop")}/watch`, { session: fresh })
+    expect(bebop.body.link).toMatch(/^https:\/\/www\.themoviedb\.org\/tv\/30991-[^/]+\/watch\?locale=US$/)
+    expect((await call("GET", `/items/${await anime("Attack on Titan Picture Drama")}/watch`, { session: fresh })).body).toBeNull()
     expect((await call("GET", "/items/999999999/watch", { session: fresh })).status).toBe(404)
   })
 
