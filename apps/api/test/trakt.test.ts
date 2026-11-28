@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest"
+import { ConfigProvider, Effect } from "effect"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { Meter, TraktApi } from "../src/TraktApi.ts"
 import { traktRows } from "../src/Trakt.ts"
 
 const breakingBad = { title: "Breaking Bad", year: 2008, ids: { trakt: 1, imdb: "tt0903747", tmdb: 1396 }, aired_episodes: 62, status: "ended" }
@@ -48,5 +50,33 @@ describe("trakt rows", () => {
       ["watched:movie:99:2024-04-02T00:00:00.000Z", "finished", null, { source: "tmdb_movie", id: "777" }],
       ["rating:show:1:2024-04-01T00:00:00.000Z", null, 5, { source: "imdb", id: "tt0903747" }]
     ])
+  })
+})
+
+describe("Trakt rate limits", () => {
+  const api = (fetchFn: typeof fetch) => {
+    vi.stubGlobal("fetch", fetchFn)
+    return Effect.runPromise(
+      Effect.gen(function*() {
+        const trakt = yield* TraktApi
+        return yield* trakt.get("/sync/last_activities", "token", new Meter(10)).pipe(Effect.flip, Effect.map((e) => e.message), Effect.orElseSucceed(() => "ok"))
+      }).pipe(Effect.provide(TraktApi.layer), Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ TRAKT_CLIENT_ID: "client" }))))
+    )
+  }
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("waits out a short 429 and retries once", async () => {
+    let calls = 0
+    const result = await api((async () => {
+      calls++
+      return calls === 1 ? new Response("", { status: 429, headers: { "retry-after": "0" } }) : new Response("{}", { status: 200 })
+    }) as typeof fetch)
+    expect([result, calls]).toEqual(["ok", 2])
+  })
+
+  it("names the limit and when to try again", async () => {
+    const result = await api((async () =>
+      new Response("", { status: 429, headers: { "retry-after": "600", "x-ratelimit": JSON.stringify({ name: "AUTHED_API_GET_LIMIT", period: 300 }) } })) as typeof fetch)
+    expect(result).toBe("Trakt is limiting Magpie's requests (AUTHED_API_GET_LIMIT). Try again in 10 minutes.")
   })
 })
