@@ -32,6 +32,7 @@ const fakeTmdb = Tmdb.of({
     const pages = catalogue[key] ?? [[]]
     return Effect.succeed({ totalPages: pages.length, ids: pages[page - 1] ?? [] })
   },
+  isAnimation: () => Effect.succeed(true),
   seasons: (tmdbId: string) => Effect.succeed(tmdbId === "1396" ? [{ number: 1, episodes: 7 }, { number: 2, episodes: 13 }] : [])
 })
 

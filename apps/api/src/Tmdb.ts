@@ -26,6 +26,8 @@ export type ProviderEntry = typeof ProviderEntry.Type
 const Regions = Schema.Struct({ results: Schema.Array(Schema.Struct({ iso_3166_1: Schema.String, english_name: Schema.String })) })
 const Providers = Schema.Struct({ results: Schema.Array(ProviderEntry) })
 const ItemProviders = Schema.Struct({ results: Schema.Record(Schema.String, RegionOffers) })
+const Genres = Schema.Struct({ genres: Schema.optional(Schema.Array(Schema.Struct({ id: Schema.Number }))) })
+const ANIMATION = 16
 const TvSeasons = Schema.Struct({
   seasons: Schema.optional(Schema.Array(Schema.Struct({ season_number: Schema.Number, episode_count: Schema.NullOr(Schema.Number) })))
 })
@@ -66,6 +68,8 @@ export class Tmdb extends Context.Service<Tmdb, {
   discover(media: Media, region: string, providerId: number, page: number): Effect.Effect<{ readonly totalPages: number; readonly ids: ReadonlyArray<number> }, TmdbError>
   /** Episodes per season of a show, specials (season 0) and empty seasons left out. */
   seasons(tmdbId: string): Effect.Effect<ReadonlyArray<{ readonly number: number; readonly episodes: number }>, TmdbError>
+  /** Whether TMDB files the title under Animation. */
+  isAnimation(media: Media, tmdbId: string): Effect.Effect<boolean, TmdbError>
 }>()("magpie/Tmdb") {
   static readonly layer = Layer.effect(
     Tmdb,
@@ -131,7 +135,10 @@ export class Tmdb extends Context.Service<Tmdb, {
           )
         )
 
-      return Tmdb.of({ regions, providers, offers, discover, seasons })
+      const isAnimation = (media: Media, tmdbId: string) =>
+        get(Genres, `/${media}/${tmdbId}`, {}, DAY).pipe(Effect.map((r) => (r.genres ?? []).some((g) => g.id === ANIMATION)))
+
+      return Tmdb.of({ regions, providers, offers, discover, seasons, isAnimation })
     })
   )
 }
