@@ -40,6 +40,7 @@ export type ApiErrorKind =
   | "ItemNotFound"
   | "ImportFailed"
   | "TraktFailed"
+  | "ListFailed"
   | "Network"
   | "Unexpected"
 
@@ -71,6 +72,8 @@ const toApiError = (cause: unknown): ApiError => {
       return new ApiError("ImportFailed", (cause as { message?: string }).message ?? "The import could not be read.")
     case "TraktFailed":
       return new ApiError("TraktFailed", (cause as { message?: string }).message ?? "Trakt didn't respond. Try again.")
+    case "ListFailed":
+      return new ApiError("ListFailed", (cause as { message?: string }).message ?? "MyAnimeList or AniList didn't respond. Try again.")
     case "HttpClientError":
       return new ApiError("Network", "Can't reach the Magpie server. Check that the API is running, then try again.")
     default:
