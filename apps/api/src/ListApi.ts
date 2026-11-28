@@ -1,5 +1,5 @@
 import type { ListService, Status } from "@magpie/contract"
-import { Config, Context, Data, Effect, Layer, Option, Redacted, Schema } from "effect"
+import { Config, Context, Data, Effect, Layer, Option, Schema } from "effect"
 
 export class ListError extends Data.TaggedError("ListError")<{ readonly message: string; readonly status?: number }> {}
 
@@ -96,7 +96,7 @@ export const malBody = (state: ListState) =>
     num_watched_episodes: String(state.progress ?? 0)
   })
 
-const AniListLists = Schema.Struct({
+export const AniListLists = Schema.Struct({
   data: Schema.Struct({
     MediaListCollection: Schema.NullOr(Schema.Struct({
       lists: Schema.Array(Schema.Struct({
@@ -142,14 +142,27 @@ export const aniListMutation = (entries: ReadonlyArray<{ readonly id: number; re
     ).join(" ")
   } }`
 
+/** Mutations for the browser to send, each saving up to a batch of entries. */
+export const aniListWrites = (entries: ReadonlyArray<{ readonly id: number; readonly state: ListState }>) => {
+  const out: Array<string> = []
+  for (let i = 0; i < entries.length; i += ANILIST_BATCH) out.push(aniListMutation(entries.slice(i, i + ANILIST_BATCH)))
+  return out
+}
+
 // MAL pages hold at most 1000 entries; AniList saves this many entries per request.
 const MAL_PAGE = 1000
 const ANILIST_BATCH = 25
 const TIMEOUT_MS = 15_000
 
+/** AniList blocks Magpie's server, so the browser signs in and talks to AniList; the server only builds the sign-in link. */
+export interface AniListClient {
+  readonly configured: boolean
+  authorizeUrl(): string
+}
+
 export class ListApi extends Context.Service<ListApi, {
   readonly mal: ListClient
-  readonly anilist: ListClient
+  readonly anilist: AniListClient
 }>()("magpie/ListApi") {
   static readonly layer = Layer.effect(
     ListApi,
@@ -157,10 +170,6 @@ export class ListApi extends Context.Service<ListApi, {
       const origin = yield* Config.String("ORIGIN").pipe(Config.withDefault("http://localhost:5173"))
       const malId = Option.getOrElse(yield* Config.option(Config.String("MAL_CLIENT_ID")), () => "").trim()
       const aniListId = Option.getOrElse(yield* Config.option(Config.String("ANILIST_CLIENT_ID")), () => "").trim()
-      const aniListSecret = Option.match(yield* Config.option(Config.Redacted("ANILIST_CLIENT_SECRET")), {
-        onNone: () => "",
-        onSome: (s) => Redacted.value(s).trim()
-      })
       const redirect = (service: ListService) => `${origin}/${service}/callback`
 
       const request = (name: string, url: string, init: RequestInit, budget: Budget) =>
@@ -254,63 +263,10 @@ export class ListApi extends Context.Service<ListApi, {
           })
       }
 
-      const ANILIST = "https://graphql.anilist.co"
-      const graphql = (token: string, query: string, variables: Record<string, unknown>, budget: Budget) =>
-        request("AniList", ANILIST, {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json", authorization: `Bearer ${token}` },
-          body: JSON.stringify({ query, variables })
-        }, budget)
-      const Viewer = Schema.Struct({ data: Schema.Struct({ Viewer: Schema.Struct({ id: Schema.Number, name: Schema.String }) }) })
-      const viewer = (token: string, budget: Budget) =>
-        graphql(token, "query { Viewer { id name } }", {}, budget).pipe(Effect.flatMap(decode("AniList", Viewer)), Effect.map((r) => r.data.Viewer))
-
-      const anilist: ListClient = {
-        configured: aniListId !== "" && aniListSecret !== "",
-        authorizeUrl: (state) =>
-          `https://anilist.co/api/v2/oauth/authorize?${new URLSearchParams({
-            client_id: aniListId,
-            redirect_uri: redirect("anilist"),
-            response_type: "code",
-            state
-          })}`,
-        exchange: (code, _verifier, budget) =>
-          request("AniList", "https://anilist.co/api/v2/oauth/token", {
-            method: "POST",
-            headers: { "content-type": "application/json", accept: "application/json" },
-            body: JSON.stringify({
-              grant_type: "authorization_code",
-              client_id: aniListId,
-              client_secret: aniListSecret,
-              redirect_uri: redirect("anilist"),
-              code
-            })
-          }, budget).pipe(Effect.flatMap(decode("AniList", TokenReply)), Effect.map(tokens)),
-        // AniList tokens last a year and can't be refreshed: the user connects again.
-        refresh: () => Effect.fail(new ListError({ message: "AniList sign-in expired", status: 401 })),
-        username: (token, budget) => viewer(token, budget).pipe(Effect.map((v) => v.name)),
-        list: (token, budget) =>
-          Effect.gen(function*() {
-            const me = yield* viewer(token, budget)
-            const body = yield* graphql(
-              token,
-              `query ($id: Int) { MediaListCollection(userId: $id, type: ANIME) { lists { entries {
-                mediaId status score(format: POINT_100) progress updatedAt media { idMal } } } } }`,
-              { id: me.id },
-              budget
-            )
-            return aniListEntries(yield* decode("AniList", AniListLists)(body))
-          }),
-        push: (token, entries, budget) =>
-          Effect.gen(function*() {
-            let written = 0
-            for (let i = 0; i < entries.length && budget.left > 0; i += ANILIST_BATCH) {
-              const batch = entries.slice(i, i + ANILIST_BATCH)
-              yield* graphql(token, aniListMutation(batch), {}, budget)
-              written += batch.length
-            }
-            return written
-          })
+      // The implicit grant returns the token to /anilist/callback in the URL fragment: no client secret, no server exchange.
+      const anilist: AniListClient = {
+        configured: aniListId !== "",
+        authorizeUrl: () => `https://anilist.co/api/v2/oauth/authorize?${new URLSearchParams({ client_id: aniListId, response_type: "token" })}`
       }
 
       return ListApi.of({ mal, anilist })

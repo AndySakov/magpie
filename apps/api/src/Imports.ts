@@ -152,24 +152,15 @@ const ANILIST_STATUS: Record<string, Status> = {
   COMPLETED: "finished", CURRENT: "in_progress", PLANNING: "want", DROPPED: "dropped", PAUSED: "in_progress", REPEATING: "finished"
 }
 
-export const fetchAniList = (username: string) =>
-  Effect.tryPromise({
-    try: () =>
-      fetch("https://graphql.anilist.co", {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({
-          query: `query ($u: String) { MediaListCollection(userName: $u, type: ANIME) { lists { entries {
-            mediaId score(format: POINT_10_DECIMAL) status progress updatedAt
-            media { title { english romaji } seasonYear } } } } }`,
-          variables: { u: username.trim() }
-        })
-      }).then(async (r) => ({ status: r.status, json: await r.json() })),
-    catch: () => new ImportFailed({ message: "Could not reach AniList" })
+/** AniList's reply to ANILIST_QUERIES.userList, which the browser fetches because AniList blocks Magpie's server. */
+export const parseAniList = (content: string, username: string) =>
+  Effect.try({
+    try: () => JSON.parse(content) as unknown,
+    catch: () => new ImportFailed({ message: "Unexpected reply from AniList" })
   }).pipe(
-    Effect.flatMap(({ status, json }) =>
+    Effect.flatMap((json) =>
       Schema.decodeUnknownEffect(AniListLists)(json).pipe(
-        Effect.mapError(() => new ImportFailed({ message: `Unexpected reply from AniList (HTTP ${status})` })),
+        Effect.mapError(() => new ImportFailed({ message: "Unexpected reply from AniList" })),
         Effect.flatMap((res) => {
           const collection = res.data?.MediaListCollection
           if (collection) return Effect.succeed(collection.lists)
@@ -177,7 +168,7 @@ export const fetchAniList = (username: string) =>
           if (!error || error.status === 404) {
             return Effect.fail(new ImportFailed({ message: `AniList user "${username}" not found or list is private` }))
           }
-          return Effect.fail(new ImportFailed({ message: `AniList refused the request: ${error.message} (HTTP ${status})` }))
+          return Effect.fail(new ImportFailed({ message: `AniList refused the request: ${error.message}${error.status ? ` (HTTP ${error.status})` : ""}` }))
         })
       )
     ),
@@ -247,7 +238,7 @@ export class Imports extends Context.Service<Imports, {
 
       const run = Effect.fn("Imports.run")(function*(userId: UserId, source: ImportSource, content: string, filename?: string) {
         const rows: Array<ImportRow> = source === "anilist"
-          ? yield* fetchAniList(content)
+          ? yield* parseAniList(content, filename ?? "")
           : yield* Effect.try({
             try: () =>
               source === "letterboxd" ? parseLetterboxd(content, filename)

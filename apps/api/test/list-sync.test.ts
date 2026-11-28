@@ -1,5 +1,5 @@
 import { PgClient } from "@effect/sql-pg"
-import type { ListService, UserId } from "@magpie/contract"
+import type { ListService, ListSyncResult, UserId } from "@magpie/contract"
 import { Effect, Layer, Redacted } from "effect"
 import { SqlClient } from "effect/sql"
 import { fileURLToPath } from "node:url"
@@ -31,32 +31,82 @@ const entry = (id: number, status: ListState["status"], rating: number | null, p
 
 let remote: Record<ListService, Map<number, RemoteEntry>>
 let writes: Record<ListService, Array<string>>
-let enriched: Array<{ anilist: ReadonlyArray<number>; mal: ReadonlyArray<number> }>
+let enriched: Array<ReadonlyArray<number>>
+let lookups: Array<ReadonlyArray<number>>
 
 const describeState = (s: ListState) => `${s.status}:${s.rating ?? "-"}:${s.progress ?? "-"}`
 
-const fakeClient = (service: ListService): ListClient => ({
+const malClient: ListClient = {
   configured: true,
-  authorizeUrl: (state) => `https://example.test/${service}?state=${state}`,
+  authorizeUrl: (state) => `https://example.test/mal?state=${state}`,
   exchange: (_code, _verifier, budget: Budget) =>
     budget.take.pipe(Effect.as({ accessToken: "t1", refreshToken: "r1", expiresAt: new Date(Date.now() + 30 * 86_400_000) })),
   refresh: (_token, budget: Budget) => budget.take.pipe(Effect.as({ accessToken: "t2", refreshToken: "r2", expiresAt: null })),
   username: (_token, budget: Budget) => budget.take.pipe(Effect.as("tester")),
-  list: (_token, budget: Budget) => budget.take.pipe(Effect.andThen(Effect.sync(() => [...remote[service].values()]))),
+  list: (_token, budget: Budget) => budget.take.pipe(Effect.andThen(Effect.sync(() => [...remote.mal.values()]))),
   push: (_token, entries, budget: Budget) =>
     Effect.gen(function*() {
       let written = 0
       for (const e of entries) {
         if (budget.left <= 0) break
         yield* budget.take
-        const malId = remote[service].get(e.id)?.malId ?? (service === "mal" ? e.id : null)
-        remote[service].set(e.id, { id: e.id, malId, state: { ...e.state, updatedAt: new Date() } })
-        writes[service].push(`${e.id}=${describeState(e.state)}`)
+        remote.mal.set(e.id, { id: e.id, malId: e.id, state: { ...e.state, updatedAt: new Date() } })
+        writes.mal.push(`${e.id}=${describeState(e.state)}`)
         written++
       }
       return written
     })
+}
+
+const TO_ANILIST = { want: "PLANNING", in_progress: "CURRENT", finished: "COMPLETED", dropped: "DROPPED" } as const
+const FROM_ANILIST: Record<string, ListState["status"]> = { PLANNING: "want", CURRENT: "in_progress", COMPLETED: "finished", DROPPED: "dropped" }
+
+// What the browser reads from AniList: the user's list, each entry with its media.
+const aniListReply = () => ({
+  data: {
+    MediaListCollection: {
+      lists: [{
+        entries: [...remote.anilist.values()].map((e) => ({
+          mediaId: e.id,
+          status: e.state.status ? TO_ANILIST[e.state.status] : null,
+          score: (e.state.rating ?? 0) * 20,
+          progress: e.state.progress ?? 0,
+          updatedAt: Math.floor(e.state.updatedAt.getTime() / 1000),
+          media: { id: e.id, idMal: e.malId }
+        }))
+      }]
+    }
+  }
 })
+
+// What the browser does with the mutations the server hands back.
+const sendToAniList = (mutation: string) => {
+  for (const m of mutation.matchAll(/SaveMediaListEntry\(mediaId: (\d+)(?:, status: (\w+))?, scoreRaw: (\d+), progress: (\d+)\)/g)) {
+    const id = Number(m[1])
+    const state: ListState = {
+      status: m[2] ? FROM_ANILIST[m[2]]! : null,
+      rating: Number(m[3]) > 0 ? Number(m[3]) / 20 : null,
+      progress: Number(m[4]) > 0 ? Number(m[4]) : null,
+      updatedAt: new Date()
+    }
+    remote.anilist.set(id, { id, malId: remote.anilist.get(id)?.malId ?? null, state })
+    writes.anilist.push(`${id}=${describeState(state)}`)
+  }
+}
+
+/** One sync as the web app runs it: read AniList, answer the server's request for media, send its writes to AniList. */
+const browserSync = (lists: ListSync["Service"], userId: UserId, opts?: { readonly withAniList?: boolean }) =>
+  Effect.gen(function*() {
+    const anilist = opts?.withAniList === false ? undefined : aniListReply()
+    let reply = yield* lists.sync(userId, { anilist })
+    if (reply._tag === "ListSyncNeedsMedia") {
+      lookups.push(reply.mal)
+      reply = yield* lists.sync(userId, { anilist, media: [] })
+    }
+    if (reply._tag !== "ListSyncDone") throw new Error("asked for media twice")
+    for (const m of reply.anilistWrites) sendToAniList(m)
+    return reply.result as ListSyncResult
+  })
 
 const fakeEnrich = Layer.effect(
   Enrich,
@@ -64,10 +114,11 @@ const fakeEnrich = Layer.effect(
     const sql = yield* SqlClient.SqlClient
     return Enrich.of({
       search: () => Effect.succeed([]),
-      anime: (ids) =>
+      persistAniList: (media) =>
         Effect.gen(function*() {
+          const ids = media.map((m) => (m as { id: number }).id)
           enriched.push(ids)
-          if (!ids.anilist.includes(NEW_ANILIST)) return 0
+          if (!ids.includes(NEW_ANILIST)) return 0
           const [item] = yield* sql<{ id: number }>`INSERT INTO item (category, title) VALUES ('anime', 'Sync Test Show') RETURNING id::int AS id`
           yield* sql`INSERT INTO item_external_id (source, external_id, item_id)
                      VALUES ('anilist', ${String(NEW_ANILIST)}, ${item!.id}), ('mal', ${String(NEW_MAL)}, ${item!.id})`
@@ -82,7 +133,7 @@ const db = PgClient.layer({ url: Redacted.make(process.env.DATABASE_URL!), maxCo
 const layer = ListSync.layer.pipe(
   Layer.provideMerge(Library.layer),
   Layer.provide(fakeEnrich),
-  Layer.provide(Layer.succeed(ListApi, ListApi.of({ mal: fakeClient("mal"), anilist: fakeClient("anilist") }))),
+  Layer.provide(Layer.succeed(ListApi, ListApi.of({ mal: malClient, anilist: { configured: true, authorizeUrl: () => "https://example.test/anilist" } }))),
   Layer.provideMerge(db)
 )
 
@@ -132,6 +183,7 @@ run("list sync", () => {
     }
     writes = { mal: [], anilist: [] }
     enriched = []
+    lookups = []
   })
 
   it("first sync brings Magpie and both lists to the same titles, adding what the catalog lacks", async () => {
@@ -142,7 +194,7 @@ run("list sync", () => {
           change: { status: "finished", rating: 4.5 },
           origin: { source: "test", sourceEventId: "bebop", occurredAt: at("2024-03-01T00:00:00Z") }
         }])
-        return [yield* lists.sync(userId), yield* shelf(sql, userId)] as const
+        return [yield* browserSync(lists, userId), yield* shelf(sql, userId)] as const
       }))
     expect(rows).toEqual([
       "Cowboy Bebop:finished:4.5:-",
@@ -153,30 +205,31 @@ run("list sync", () => {
     expect(writes.mal.sort()).toEqual([`${BEBOP}=finished:4.5:-`, `${BROTHERHOOD}=want:-:-`, `${NEW_MAL}=finished:4:12`].sort())
     expect(writes.anilist.sort()).toEqual([`${BEBOP}=finished:4.5:-`, `${DEATH_NOTE}=in_progress:-:5`].sort())
     expect({ ...result }).toEqual({ pulled: 3, pushed: 5, added: 1, unmatched: 1, pending: 0 })
-    expect(enriched).toEqual([{ anilist: [NEW_ANILIST], mal: [UNKNOWN_MAL] }])
+    expect({ lookups, enriched }).toEqual({ lookups: [[UNKNOWN_MAL]], enriched: [[NEW_ANILIST]] })
   })
 
   it("a second sync with nothing changed writes nothing and doesn't look up unmatched titles again", async () => {
     const second = await isolated(({ lists, userId }) =>
       Effect.gen(function*() {
-        yield* lists.sync(userId)
+        yield* browserSync(lists, userId)
         writes = { mal: [], anilist: [] }
         enriched = []
-        return yield* lists.sync(userId)
+        lookups = []
+        return yield* browserSync(lists, userId)
       }))
     expect({ ...second }).toEqual({ pulled: 0, pushed: 0, added: 0, unmatched: 1, pending: 0 })
     expect(writes).toEqual({ mal: [], anilist: [] })
-    expect(enriched).toEqual([])
+    expect({ lookups, enriched }).toEqual({ lookups: [], enriched: [] })
   })
 
   it("the newest edit wins and reaches the other list, even when it moves a title back", async () => {
     const rows = await isolated(({ lists, sql, userId }) =>
       Effect.gen(function*() {
-        yield* lists.sync(userId)
+        yield* browserSync(lists, userId)
         writes = { mal: [], anilist: [] }
         // A rewatch on MAL: finished in Magpie, watching again with a lower episode count.
         remote.mal.set(NEW_MAL, entry(NEW_MAL, "in_progress", 4, 2, new Date(Date.now() + 60_000).toISOString()))
-        yield* lists.sync(userId)
+        yield* browserSync(lists, userId)
         return yield* shelf(sql, userId)
       }))
     expect(rows).toContain("Sync Test Show:in_progress:4:2")
@@ -186,11 +239,17 @@ run("list sync", () => {
   it("an edit in Magpie after the sync goes out to both lists", async () => {
     await isolated(({ lists, library, sql, userId }) =>
       Effect.gen(function*() {
-        yield* lists.sync(userId)
+        yield* browserSync(lists, userId)
         writes = { mal: [], anilist: [] }
         yield* library.update(userId, (yield* itemId(sql, BROTHERHOOD)) as never, { status: "in_progress", progress: 3 } as never)
-        yield* lists.sync(userId)
+        yield* browserSync(lists, userId)
       }))
     expect(writes).toEqual({ mal: [`${BROTHERHOOD}=in_progress:-:3`], anilist: [`${BROTHERHOOD}=in_progress:-:3`] })
+  })
+
+  it("without AniList's list, syncs MAL and leaves AniList alone", async () => {
+    const result = await isolated(({ lists, userId }) => browserSync(lists, userId, { withAniList: false }))
+    expect(writes.anilist).toEqual([])
+    expect({ ...result }).toEqual({ pulled: 1, pushed: 0, added: 0, unmatched: 1, pending: 0 })
   })
 })

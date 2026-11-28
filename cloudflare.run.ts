@@ -44,7 +44,6 @@ export default Alchemy.Stack(
     // MAL and AniList sync. Client ids are public. AniList also needs its secret: without it AniList stays hidden.
     const malClientId = yield* Config.String("MAL_CLIENT_ID").pipe(Config.withDefault("254a6cae51f042182bbd45ca57aa884a"))
     const aniListClientId = yield* Config.String("ANILIST_CLIENT_ID").pipe(Config.withDefault("58371"))
-    const aniListSecret = yield* Config.option(Config.Redacted("ANILIST_CLIENT_SECRET"))
     const alertTo = yield* Config.option(Config.String("ALERT_EMAIL_TO"))
     const alertFrom = yield* Config.option(Config.String("ALERT_EMAIL_FROM"))
     const mail = Option.isSome(alertTo) && Option.isSome(alertFrom)
@@ -79,7 +78,6 @@ export default Alchemy.Stack(
         ...(Option.isSome(traktClientId) && traktClientId.value.trim() !== "" ? { TRAKT_CLIENT_ID: traktClientId.value.trim() } : {}),
         MAL_CLIENT_ID: malClientId,
         ANILIST_CLIENT_ID: aniListClientId,
-        ...(Option.isSome(aniListSecret) ? { ANILIST_CLIENT_SECRET: aniListSecret.value } : {}),
         HYPERDRIVE: db,
         AI: Cloudflare.Workers.AI(),
         RP_ID: domain,

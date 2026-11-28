@@ -3,6 +3,7 @@ import {
   Filters,
   ImportRequest,
   ItemPatch,
+  ListSyncRequest,
   MagpieApi,
   Preferences,
   SearchFurther,
@@ -194,7 +195,18 @@ export const api = {
   listConnect: (service: ListService) => call((c) => c.lists.connect({ params: { service } })),
   listCallback: (service: ListService, code: string, state: string) =>
     call((c) => c.lists.callback({ params: { service }, payload: { code, state } })),
-  listSync: () => call((c) => c.lists.sync()),
+  listSaveAniListToken: (accessToken: string, username: string, expiresIn: number | null) =>
+    call((c) => c.lists.saveAniListToken({ payload: { accessToken, username, expiresIn } })),
+  listAniListToken: () => call((c) => c.lists.aniListToken()),
+  listSync: (payload: { readonly anilist?: unknown; readonly media?: ReadonlyArray<unknown> }) =>
+    call((c) =>
+      c.lists.sync({
+        payload: new ListSyncRequest({
+          ...(payload.anilist !== undefined ? { anilist: payload.anilist } : {}),
+          ...(payload.media !== undefined ? { media: payload.media } : {})
+        })
+      })
+    ),
   listDisconnect: (service: ListService) => call((c) => c.lists.disconnect({ params: { service } })),
 
   watchlist: (filter: { status?: Status; category?: Category }) => call((c) => c.library.watchlist({ query: filter })),
