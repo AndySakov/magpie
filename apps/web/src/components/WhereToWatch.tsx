@@ -173,6 +173,9 @@ export function WhereToWatch({ item }: { item: Item }) {
   }, [id, canWatch, region, saving])
 
   if (!canWatch) return null
+  // Only anime that came from TMDB has offers, and that isn't known until they arrive: show nothing for anime until then.
+  const anime = item.category === "anime"
+  if (anime && (region === null || state.tag !== "done" || state.options === null)) return null
   if (region === null) {
     return (
       <PickRegion
@@ -186,8 +189,6 @@ export function WhereToWatch({ item }: { item: Item }) {
     )
   }
   const options = state.tag === "done" ? state.options : null
-  // Only anime that came from TMDB has offers to look up; for the rest there is nothing to say.
-  if (state.tag === "done" && options === null && item.category === "anime") return null
   const groups = options
     ? ([
       ["Stream", options.stream],
