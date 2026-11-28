@@ -143,7 +143,8 @@ const fromAniList = (m: typeof AniListMedia.Type): Candidate | null => {
     lengthUnit: m.episodes ? "episodes" : null,
     isAdult: m.isAdult ?? false,
     languages: ["ja"],
-    imageUrl: m.coverImage.large,
+    // AniList media can come from the browser, so only AniList's own image host is trusted.
+    imageUrl: m.coverImage.large?.startsWith("https://s4.anilist.co/") ? m.coverImage.large : null,
     votes: m.popularity ?? 0,
     meta: { pop_raw: m.popularity, rating_raw: m.averageScore ? m.averageScore / 100 : null, ...(m.format ? { format: m.format } : {}) },
     creators: m.studios.nodes.map((s) => ({ source: "studio", externalId: s.name.toLowerCase(), name: s.name, role: "studio" }))
@@ -263,17 +264,18 @@ export class Enrich extends Context.Service<Enrich, {
           { headers: { accept: "application/json", "user-agent": "Magpie/1.0 (friends-only recommendations)" } }
         ).pipe(Effect.map(Option.map((page) => page.docs.map(fromOpenLibrary).filter((c): c is Candidate => c !== null))))
 
-      const lookups = (q: string, category: Category | null, aniListReply: unknown) => {
+      /** The server's own lookups. AniList's reply comes from the browser and is taken separately. */
+      const lookups = (q: string, category: Category | null) => {
         switch (category) {
           case "movie":
           case "tv":
             return [tmdb(q, category)]
           case "anime":
-            return [anilist(aniListReply)]
+            return []
           case "book":
             return [openLibrary(q)]
           case null:
-            return [tmdb(q, "multi"), anilist(aniListReply), openLibrary(q)]
+            return [tmdb(q, "multi"), openLibrary(q)]
         }
       }
 
@@ -321,11 +323,11 @@ export class Enrich extends Context.Service<Enrich, {
       const search = Effect.fn("Enrich.search")(function*(q: string, category: Category | null, showMature: boolean, aniListReply?: unknown) {
         const query = q.trim().toLowerCase()
         const key = `${category ?? "all"}:${query}`
-        const fresh = yield* sql<{ query: string }>`
-          SELECT query FROM search_enrichment WHERE query = ${key} AND searched_at > now() - make_interval(days => ${CACHE_DAYS})`
-        if (fresh.length > 0) return []
-
-        const results = yield* Effect.all(lookups(query, category, aniListReply), { concurrency: "unbounded" })
+        // The cache covers the server's own lookups. The browser's AniList reply is taken every time, since anyone can send one.
+        const fresh = (yield* sql<{ query: string }>`
+          SELECT query FROM search_enrichment WHERE query = ${key} AND searched_at > now() - make_interval(days => ${CACHE_DAYS})`).length > 0
+        const own = fresh ? [] : yield* Effect.all(lookups(query, category), { concurrency: "unbounded" })
+        const results = aniListReply === undefined ? own : [...own, yield* anilist(aniListReply)]
         if (results.every(Option.isNone)) return []
         const candidates = results
           .flatMap((r) => Option.getOrElse(r, () => []))
@@ -337,7 +339,7 @@ export class Enrich extends Context.Service<Enrich, {
         yield* embedder.embedItems(persisted.flatMap((p) => p.inserted ? [p.id] : []))
         const ids = persisted.map((p) => p.id)
         // A source that didn't answer gets asked again next time.
-        if (results.every(Option.isSome)) {
+        if (own.length > 0 && own.every(Option.isSome)) {
           yield* sql`
             INSERT INTO search_enrichment (query) VALUES (${key})
             ON CONFLICT (query) DO UPDATE SET searched_at = now()`
