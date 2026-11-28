@@ -298,5 +298,27 @@ run("magpie e2e", () => {
     it("rejects queries under three characters", async () => {
       expect((await further("hp")).status).toBe(400)
     })
+
+    it("adds anime from the AniList reply the browser sends, and asks again when the browser couldn't reach AniList", async () => {
+      const q = "magpie search test anime"
+      localSql(`DELETE FROM search_enrichment WHERE query = 'anime:${q}';
+        DELETE FROM item WHERE id IN (SELECT item_id FROM item_external_id WHERE source = 'anilist' AND external_id = '990000777')`)
+      const media = {
+        id: 990000777, idMal: null, title: { romaji: "Magpie Search Test Anime", english: null }, startDate: { year: 2024 },
+        genres: ["Drama"], episodes: 12, format: "TV", isAdult: false, description: "A test.", averageScore: 70, popularity: 100,
+        coverImage: { large: "https://tracker.example/pixel.gif" }, studios: { nodes: [] }
+      }
+      const unreached = await call("POST", "/search/further", { body: { q, category: "anime" }, session })
+      expect([unreached.status, unreached.body]).toEqual([200, []])
+      const found = await call("POST", "/search/further", { body: { q, category: "anime", anilist: { data: { Page: { media: [media] } } } }, session })
+      expect(found.status).toBe(200)
+      expect(found.body.map((i: { title: string; category: string; year: number }) => [i.title, i.category, i.year]))
+        .toEqual([["Magpie Search Test Anime", "anime", 2024]])
+      expect(found.body[0].imageUrl).toBeNull()
+      // A reply can't mark the search as done: the next one is still taken.
+      const again = await call("POST", "/search/further", { body: { q, category: "anime", anilist: { data: { Page: { media: [media] } } } }, session })
+      expect(again.body.map((i: { title: string }) => i.title)).toEqual(["Magpie Search Test Anime"])
+      localSql(`DELETE FROM item WHERE id IN (SELECT item_id FROM item_external_id WHERE source = 'anilist' AND external_id = '990000777')`)
+    })
   })
 })

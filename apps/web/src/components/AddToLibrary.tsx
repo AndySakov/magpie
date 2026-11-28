@@ -1,6 +1,7 @@
 import { CATEGORIES, type Category, type Item, type ItemId, type Status, type UserItem } from "@magpie/contract"
 import { AnimatePresence, motion } from "motion/react"
 import { useEffect, useRef, useState } from "react"
+import { searchAniList } from "../anilist"
 import { api } from "../api"
 import { Art, CATEGORY_LABEL, Icon, Seg, Sheet, Stars, metaLine } from "../ui"
 
@@ -62,7 +63,8 @@ export function AddToLibrary({
 
   const lookFurther = (q: string, ticket: number) => {
     setFurther({ tag: "loading" })
-    api.searchFurther(q, category).then(
+    const anime = category === null || category === "anime" ? searchAniList(q) : Promise.resolve(undefined)
+    anime.then((anilist) => api.searchFurther(q, category, anilist)).then(
       (items) => ticket === latest.current && setFurther({ tag: "done", items }),
       () => ticket === latest.current && setFurther({ tag: "failed" })
     )

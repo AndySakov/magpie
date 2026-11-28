@@ -25,6 +25,10 @@ const errorOf = (reply: unknown) => (reply as { errors?: ReadonlyArray<{ message
 export const importAniList = async (username: string) =>
   api.importHistory("anilist", JSON.stringify(await gql(ANILIST_QUERIES.userList, { u: username })), username)
 
+/** AniList's search reply for "Search further", or undefined when AniList can't be reached; the server then searches the rest. */
+export const searchAniList = (q: string): Promise<unknown> =>
+  gql(ANILIST_QUERIES.search, { q }).then((r) => (errorOf(r) ? undefined : r), () => undefined)
+
 const PENDING = "magpie:anilist-connect"
 
 export const connectAniList = async () => {
