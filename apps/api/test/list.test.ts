@@ -33,7 +33,7 @@ describe("reconcile", () => {
 
   it("does nothing when every copy already agrees, whichever is newest", () => {
     const sameLater = { ...newer, updatedAt: at("2024-03-01T00:00:00Z") }
-    expect(reconcile(newer, { mal: sameLater, anilist: newer }, ["mal", "anilist"])).toEqual({ pull: null, push: [], remove: [], state: sameLater })
+    expect(reconcile(newer, { mal: sameLater, anilist: newer }, ["mal", "anilist"])).toEqual({ pull: null, push: [], remove: [], state: newer })
   })
 
   it("keeps Magpie's copy on a tie", () => {
@@ -55,6 +55,20 @@ describe("reconcile", () => {
     const connected = { mal: at("2024-01-01T00:00:00Z"), anilist: at("2024-04-01T00:00:00Z") }
     expect(reconcile(removed, { mal: newer, anilist: newer }, ["mal", "anilist"], connected))
       .toEqual({ pull: null, push: [], remove: ["mal"], state: null })
+  })
+
+  it("takes a removal from one list into Magpie and the other list", () => {
+    const gone = state(null, null, null, "2024-03-01T00:00:00Z")
+    // Magpie wrote this copy to AniList after MAL's last sync: it mirrors Magpie, so the removal still outranks it.
+    const mirror = { ...newer, updatedAt: at("2024-03-02T00:00:00Z") }
+    expect(reconcile(newer, { mal: gone, anilist: mirror }, ["mal", "anilist"], { mal: at("2024-01-01T00:00:00Z"), anilist: at("2024-01-01T00:00:00Z") }))
+      .toEqual({ pull: { from: "mal", state: gone }, push: [], remove: ["anilist"], state: null })
+  })
+
+  it("keeps a title edited since the list it was removed from last synced", () => {
+    const gone = state(null, null, null, "2024-01-15T00:00:00Z")
+    expect(reconcile(newer, { mal: gone }, ["mal"], { mal: at("2024-01-01T00:00:00Z") }))
+      .toEqual({ pull: null, push: ["mal"], remove: [], state: newer })
   })
 
   it("lets a list edit made after a removal bring the title back", () => {

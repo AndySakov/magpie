@@ -113,7 +113,11 @@ const sendToAniList = (mutation: string) => {
 }
 
 /** One sync as the web app runs it: read AniList, answer the server's request for media, send its writes to AniList. */
-const browserSync = (lists: ListSync["Service"], userId: UserId, opts?: { readonly withAniList?: boolean; readonly extraMedia?: ReadonlyArray<unknown> }) =>
+const browserSync = (
+  lists: ListSync["Service"],
+  userId: UserId,
+  opts?: { readonly withAniList?: boolean; readonly extraMedia?: ReadonlyArray<unknown>; readonly dropWrites?: boolean }
+) =>
   Effect.gen(function*() {
     const anilist = opts?.withAniList === false ? undefined : aniListReply()
     let reply = yield* lists.sync(userId, { anilist })
@@ -122,7 +126,7 @@ const browserSync = (lists: ListSync["Service"], userId: UserId, opts?: { readon
       reply = yield* lists.sync(userId, { anilist, media: opts?.extraMedia ?? [] })
     }
     if (reply._tag !== "ListSyncDone") throw new Error("asked for media twice")
-    for (const m of reply.anilistWrites) sendToAniList(m)
+    if (!opts?.dropWrites) for (const m of reply.anilistWrites) sendToAniList(m)
     return reply.result as ListSyncResult
   })
 
@@ -328,5 +332,58 @@ run("list sync", () => {
         yield* browserSync(lists, userId)
       }))
     expect(writes).toEqual({ mal: [], anilist: [`${BROTHERHOOD}=removed`] })
+  })
+
+  it("a title deleted on MAL comes off Magpie and AniList", async () => {
+    const [rows, after] = await isolated(({ lists, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* browserSync(lists, userId)
+        // Death Note came from MAL, and the first sync wrote it to AniList.
+        remote.mal.delete(DEATH_NOTE)
+        writes = { mal: [], anilist: [] }
+        yield* browserSync(lists, userId)
+        return [yield* shelf(sql, userId), writes] as const
+      }))
+    expect(rows).toContain("Death Note:-:-:5")
+    expect(after).toEqual({ mal: [], anilist: [`${DEATH_NOTE}=removed`] })
+  })
+
+  it("a title deleted on AniList comes off Magpie and MAL", async () => {
+    const [rows, after] = await isolated(({ lists, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* browserSync(lists, userId)
+        remote.anilist.delete(BROTHERHOOD)
+        writes = { mal: [], anilist: [] }
+        yield* browserSync(lists, userId)
+        return [yield* shelf(sql, userId), writes] as const
+      }))
+    expect(rows).toContain("Fullmetal Alchemist: Brotherhood:-:-:-")
+    expect(after).toEqual({ mal: [`${BROTHERHOOD}=removed`], anilist: [] })
+  })
+
+  it("a Magpie edit after the list's last sync outranks a deletion there", async () => {
+    const [rows, after] = await isolated(({ lists, library, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* browserSync(lists, userId)
+        remote.mal.delete(DEATH_NOTE)
+        yield* library.update(userId, (yield* itemId(sql, DEATH_NOTE)) as never, { status: "finished" } as never)
+        writes = { mal: [], anilist: [] }
+        yield* browserSync(lists, userId)
+        return [yield* shelf(sql, userId), writes] as const
+      }))
+    expect(rows).toContain("Death Note:finished:-:5")
+    expect(after).toEqual({ mal: [`${DEATH_NOTE}=finished:-:5`], anilist: [`${DEATH_NOTE}=finished:-:5`] })
+  })
+
+  it("an AniList write that never landed is written again, not taken for a deletion", async () => {
+    const [rows, after] = await isolated(({ lists, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* browserSync(lists, userId, { dropWrites: true })
+        writes = { mal: [], anilist: [] }
+        yield* browserSync(lists, userId)
+        return [yield* shelf(sql, userId), writes] as const
+      }))
+    expect(rows).toContain("Death Note:in_progress:-:5")
+    expect(after).toEqual({ mal: [], anilist: [`${DEATH_NOTE}=in_progress:-:5`] })
   })
 })
