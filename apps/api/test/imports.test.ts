@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest"
-import { parseCsv, parseGoodreads, parseImdb, parseLetterboxd, parseMal } from "../src/Imports.ts"
+import { Effect } from "effect"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { fetchAniList, parseCsv, parseGoodreads, parseImdb, parseLetterboxd, parseMal } from "../src/Imports.ts"
 
 describe("parseCsv", () => {
   it("handles quoted commas, escaped quotes, CRLF and a BOM", () => {
@@ -74,5 +75,52 @@ describe("parseMal", () => {
       ["5114", "Fullmetal Alchemist: Brotherhood", 5, "finished", 64],
       ["1535", "Death Note", null, "dropped", 12]
     ])
+  })
+})
+
+describe("fetchAniList", () => {
+  const reply = (status: number, body: unknown) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })))
+  const failure = (username: string) => Effect.runPromise(Effect.flip(fetchAniList(username))).then((e) => e.message)
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("passes on AniList's reason when it rejects the request", async () => {
+    reply(429, { data: null, errors: [{ message: "Too Many Requests.", status: 429 }] })
+    expect(await failure("MrPresident3293")).toBe("AniList refused the request: Too Many Requests. (HTTP 429)")
+  })
+
+  it("says the user was not found when AniList has no such user", async () => {
+    reply(404, { errors: [{ message: "User not found", status: 404 }], data: { MediaListCollection: null } })
+    expect(await failure("nobody")).toBe('AniList user "nobody" not found or list is private')
+  })
+
+  it("reads list entries", async () => {
+    reply(200, {
+      data: {
+        MediaListCollection: {
+          lists: [{
+            entries: [{
+              mediaId: 21,
+              score: 9,
+              status: "COMPLETED",
+              progress: 12,
+              updatedAt: 1700000000,
+              media: { title: { english: null, romaji: "Mushishi" }, seasonYear: 2005 }
+            }]
+          }]
+        }
+      }
+    })
+    expect(await Effect.runPromise(fetchAniList(" someone "))).toEqual([{
+      key: "21",
+      category: "anime",
+      title: "Mushishi",
+      year: 2005,
+      ref: { source: "anilist", id: "21" },
+      rating: 4.5,
+      status: "finished",
+      progress: 12,
+      at: new Date(1700000000 * 1000)
+    }])
   })
 })
