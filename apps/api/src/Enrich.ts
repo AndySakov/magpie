@@ -123,6 +123,7 @@ const fromTmdb = (r: typeof TmdbResult.Type, category: "movie" | "tv"): Candidat
     meta: {
       pop_raw: r.vote_count ?? null,
       rating_raw: r.vote_average && r.vote_count ? r.vote_average / 10 : null,
+      tmdb_animation: (r.genre_ids ?? []).includes(16),
       ...(r.backdrop_path ? { backdrop_url: `${IMAGE_BASE}/w1280${r.backdrop_path}` } : {})
     },
     creators: []

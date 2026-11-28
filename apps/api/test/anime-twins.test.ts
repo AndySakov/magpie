@@ -92,6 +92,8 @@ run("merge_anime_twins", () => {
       yield* sql`INSERT INTO event (user_id, item_id, kind, status) VALUES (${u!.id}::uuid, ${showDup}, 'status', 'finished')`
       yield* sql`INSERT INTO ml_rating (ml_user, item_id, rating) VALUES (1, ${film}, 4), (1, ${filmDup}, 2), (2, ${filmDup}, 5)`
 
+      // TMDB has confirmed these are animation (checkAnimation).
+      yield* sql`UPDATE item SET meta = meta || '{"tmdb_animation": true}'::jsonb WHERE title LIKE 'Zz %' AND 'animation' = ANY (genres)`
       const [counts] = yield* sql<{ merged: number; refiled: number }>`SELECT * FROM merge_anime_twins()`
       const ids = [
         show, film, showDup, filmDup, sameNameFilm, liveAction, curly, straight, seasonOne, seasonTwo, renamed, bare, bareTwin,

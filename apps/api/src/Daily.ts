@@ -1,9 +1,11 @@
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { SqlClient } from "effect/sql"
+import { checkAnimation } from "./animeCheck.ts"
 import { refreshAnimeIdMap } from "./animeIdMap.ts"
 import { Availability } from "./Availability.ts"
 import { EMBED_MODEL } from "./catalog.ts"
 import { Embedder } from "./Embedder.ts"
+import { Tmdb } from "./Tmdb.ts"
 import { type Assessment, assess, describe, LIMITS, shouldAlert } from "./Usage.ts"
 import { QUALITY_PARTITION } from "./ingest/finalize.ts"
 
@@ -21,7 +23,9 @@ export interface DailyConfig {
 
 const MAINTENANCE_HOUR_UTC = 3
 // TMDB requests per hourly run. Free Workers allow 50 subrequests per invocation, and the usage check needs a few.
-const SWEEP_BUDGET = 30
+const SWEEP_BUDGET = 25
+// TMDB requests per hourly run for checking that titles tagged as Japanese animation are animated.
+const ANIME_CHECK_BUDGET = 5
 const MB = 1024 * 1024
 
 const Analytics = Schema.Struct({
@@ -60,6 +64,7 @@ export class Daily extends Context.Service<Daily, {
         const sql = yield* SqlClient.SqlClient
         const embedder = yield* Embedder
         const availability = yield* Availability
+        const tmdb = yield* Tmdb
 
         const embedMissing = Effect.gen(function*() {
           const rows = yield* sql<{ id: number }>`
@@ -191,6 +196,12 @@ export class Daily extends Context.Service<Daily, {
               Effect.catchCause((c) => Effect.logError("anime id map refresh failed", c))
             )
           }
+          yield* checkAnimation(ANIME_CHECK_BUDGET).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.provideService(Tmdb, tmdb),
+            Effect.tap((r) => (r.moved > 0 ? Effect.log(`anime check: ${r.checked} checked, ${r.moved} moved back`) : Effect.void)),
+            Effect.catchCause((c) => Effect.logError("anime check failed", c))
+          )
           // Search keeps adding films and shows from TMDB, some of them anime: fold those into anime before the sweep maps offers.
           yield* sql<{ merged: number; refiled: number }>`SELECT * FROM merge_anime_twins()`.pipe(
             Effect.tap(([r]) => (r && (r.merged > 0 || r.refiled > 0) ? Effect.log(`anime twins: merged ${r.merged}, refiled ${r.refiled}`) : Effect.void)),

@@ -20,6 +20,7 @@ interface Details {
   readonly backdrop_path?: string | null
   readonly number_of_episodes?: number
   readonly original_language?: string
+  readonly genres?: ReadonlyArray<{ readonly id: number }>
   readonly videos?: { results: Array<{ site: string; type: string; key: string; official: boolean }> }
 }
 
@@ -73,6 +74,7 @@ export const ingestTmdb = Effect.fn("ingestTmdb")(function*() {
         ?? details?.videos?.results.find((v) => v.site === "YouTube" && v.type === "Trailer")
       const meta = {
         tmdb_checked: true,
+        ...(details ? { tmdb_animation: (details.genres ?? []).some((g) => g.id === 16) } : {}),
         ...(details?.backdrop_path ? { backdrop_url: `${IMAGE_BASE}/w1280${details.backdrop_path}` } : {}),
         ...(trailer ? { trailer_youtube: trailer.key } : {})
       }
