@@ -94,7 +94,7 @@ run("merge_anime_twins", () => {
 
       // TMDB has confirmed these are animation (checkAnimation).
       yield* sql`UPDATE item SET meta = meta || '{"tmdb_animation": true}'::jsonb WHERE title LIKE 'Zz %' AND 'animation' = ANY (genres)`
-      const [counts] = yield* sql<{ merged: number; refiled: number }>`SELECT * FROM merge_anime_twins()`
+      const [counts] = yield* sql<{ merged: number; refiled: number; removed: number }>`SELECT * FROM merge_anime_twins()`
       const ids = [
         show, film, showDup, filmDup, sameNameFilm, liveAction, curly, straight, seasonOne, seasonTwo, renamed, bare, bareTwin,
         koreanAnime, koreanDup, lonelyKorean, titan, titanOva, titanDup, golden, arcOne, arcTwo, heavenParent, heavenOne, heavenDup,
@@ -125,7 +125,7 @@ run("merge_anime_twins", () => {
       }
     }))
     expect(result).toEqual({
-      counts: { merged: 8, refiled: 4 },
+      counts: { merged: 8, refiled: 4, removed: 0 },
       items: [
         "show:anime", "film:anime", "sameNameFilm:anime", "liveAction:movie", "curly:anime", "seasonOne:anime", "seasonTwo:anime", "bareTwin:anime",
         "koreanAnime:anime", "lonelyKorean:movie", "titan:anime", "titanOva:anime", "golden:anime", "arcOne:anime", "arcTwo:anime",
@@ -181,5 +181,56 @@ run("merge_anime_twins", () => {
       return { refused, ...kept }
     }))
     expect(result).toEqual({ refused: true, links: 10, etag: "v1" })
+  })
+
+  it("folds an AniDB or Kitsu entry into the AniList entry its record names, and drops AniDB's entry for a whole film series", async () => {
+    const result = await inRollback(Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      const item = (title: string, year: number, format: string, ids: ReadonlyArray<readonly [string, string]>) =>
+        Effect.gen(function*() {
+          const [row] = yield* sql<{ id: number }>`
+            INSERT INTO item (category, title, year, language, genres, meta)
+            VALUES ('anime', ${title}, ${year}, 'ja', '{}', ${JSON.stringify({ format })}::jsonb) RETURNING id::int AS id`
+          for (const [source, id] of ids) {
+            yield* sql`INSERT INTO item_external_id (source, external_id, item_id) VALUES (${source}, ${id}, ${row!.id})`
+          }
+          return row!.id
+        })
+      const listed = yield* item("Zz Presage Flower", 2017, "MOVIE", [["anilist", "zz-a1"], ["imdb", "tt-zz1"]])
+      const anidbTwin = yield* item("Zz Gekijouban Presage", 2017, "MOVIE", [["anidb", "zz-d1"]])
+      // The record lumps a 2015 show in with the 2017 film: a different work.
+      yield* item("Zz Presage Show", 2015, "TV", [["kitsu", "zz-k2"]])
+      yield* item("Zz Lost Butterfly", 2019, "MOVIE", [["mal", "zz-m5"], ["imdb", "tt-zz2"]])
+      yield* item("Zz Heavens Feel Whole", 2017, "MOVIE", [["anidb", "zz-d3"]])
+      const kept = yield* item("Zz Golden Age Whole", 2012, "MOVIE", [["anidb", "zz-d4"]])
+      yield* item("Zz Golden Age I", 2012, "MOVIE", [["anilist", "zz-a6"], ["imdb", "tt-zz6"]])
+      yield* item("Zz Golden Age II", 2012, "MOVIE", [["anilist", "zz-a7"], ["imdb", "tt-zz7"]])
+      yield* sql`INSERT INTO anime_id_map (key_source, key_id, tmdb_season, anime_source, anime_id) VALUES
+                 ('anidb', 'zz-d1', NULL, 'anilist', 'zz-a1'), ('kitsu', 'zz-k2', NULL, 'anilist', 'zz-a1'),
+                 ('imdb', 'tt-zz1', NULL, 'anidb', 'zz-d3'), ('imdb', 'tt-zz2', NULL, 'anidb', 'zz-d3'),
+                 ('imdb', 'tt-zz6', NULL, 'anidb', 'zz-d4'), ('imdb', 'tt-zz7', NULL, 'anidb', 'zz-d4')`
+      const [u] = yield* sql<{ id: string }>`INSERT INTO app_user (name) VALUES ('anime-dups-test') RETURNING id::text`
+      yield* sql`INSERT INTO user_item (user_id, item_id, status, updated_at) VALUES
+                 (${u!.id}::uuid, ${anidbTwin}, 'finished', '2024-01-01'), (${u!.id}::uuid, ${kept}, 'want', '2024-01-01')`
+
+      const [counts] = yield* sql<{ merged: number; refiled: number; removed: number }>`SELECT * FROM merge_anime_twins()`
+      const titles = yield* sql<{ title: string }>`SELECT title FROM item WHERE title LIKE 'Zz %' ORDER BY title`
+      const library = yield* sql<{ title: string; status: string }>`
+        SELECT i.title, ui.status::text AS status FROM user_item ui JOIN item i ON i.id = ui.item_id
+        WHERE ui.user_id = ${u!.id}::uuid ORDER BY i.title`
+      const ids = yield* sql<{ source: string }>`SELECT source FROM item_external_id WHERE item_id = ${listed} ORDER BY source`
+      return {
+        counts: { ...counts },
+        titles: titles.map((r) => r.title),
+        library: library.map((r) => `${r.title}: ${r.status}`),
+        ids: ids.map((r) => r.source)
+      }
+    }))
+    expect(result).toEqual({
+      counts: { merged: 1, refiled: 0, removed: 1 },
+      titles: ["Zz Golden Age I", "Zz Golden Age II", "Zz Golden Age Whole", "Zz Lost Butterfly", "Zz Presage Flower", "Zz Presage Show"],
+      library: ["Zz Golden Age Whole: want", "Zz Presage Flower: finished"],
+      ids: ["anidb", "anilist", "imdb"]
+    })
   })
 })
