@@ -128,7 +128,8 @@ export const parseMal = (xml: string): Array<ImportRow> =>
   })
 
 const AniListLists = Schema.Struct({
-  data: Schema.Struct({
+  errors: Schema.optional(Schema.Array(Schema.Struct({ message: Schema.String, status: Schema.optional(Schema.Number) }))),
+  data: Schema.NullOr(Schema.Struct({
     MediaListCollection: Schema.NullOr(Schema.Struct({
       lists: Schema.Array(Schema.Struct({
         entries: Schema.Array(Schema.Struct({
@@ -144,14 +145,14 @@ const AniListLists = Schema.Struct({
         }))
       }))
     }))
-  })
+  }))
 })
 
 const ANILIST_STATUS: Record<string, Status> = {
   COMPLETED: "finished", CURRENT: "in_progress", PLANNING: "want", DROPPED: "dropped", PAUSED: "in_progress", REPEATING: "finished"
 }
 
-const fetchAniList = (username: string) =>
+export const fetchAniList = (username: string) =>
   Effect.tryPromise({
     try: () =>
       fetch("https://graphql.anilist.co", {
@@ -163,16 +164,26 @@ const fetchAniList = (username: string) =>
             media { title { english romaji } seasonYear } } } } }`,
           variables: { u: username.trim() }
         })
-      }).then((r) => r.json()),
+      }).then(async (r) => ({ status: r.status, json: await r.json() })),
     catch: () => new ImportFailed({ message: "Could not reach AniList" })
   }).pipe(
-    Effect.flatMap((json) =>
+    Effect.flatMap(({ status, json }) =>
       Schema.decodeUnknownEffect(AniListLists)(json).pipe(
-        Effect.mapError(() => new ImportFailed({ message: `AniList user "${username}" not found or list is private` }))
+        Effect.mapError(() => new ImportFailed({ message: `Unexpected reply from AniList (HTTP ${status})` })),
+        Effect.flatMap((res) => {
+          const collection = res.data?.MediaListCollection
+          if (collection) return Effect.succeed(collection.lists)
+          const error = res.errors?.[0]
+          if (!error || error.status === 404) {
+            return Effect.fail(new ImportFailed({ message: `AniList user "${username}" not found or list is private` }))
+          }
+          return Effect.fail(new ImportFailed({ message: `AniList refused the request: ${error.message} (HTTP ${status})` }))
+        })
       )
     ),
-    Effect.map((res): Array<ImportRow> =>
-      (res.data.MediaListCollection?.lists ?? []).flatMap((l) =>
+    Effect.tapError((e) => Effect.logWarning("AniList import failed", e.message)),
+    Effect.map((lists): Array<ImportRow> =>
+      lists.flatMap((l) =>
         l.entries.map((e) => ({
           key: String(e.mediaId),
           category: "anime" as const,
