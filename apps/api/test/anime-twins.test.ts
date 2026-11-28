@@ -146,6 +146,7 @@ run("merge_anime_twins", () => {
         { type: "OVA", anidb_id: 3, imdb_id: ["not-an-id"], themoviedb_id: null },
         "junk"
       ])
+      yield* sql`DELETE FROM anime_id_map`
       const [r] = yield* sql<{ n: number }>`SELECT load_anime_id_map(${doc}, 'v1') AS n`
       const map = yield* sql<{ row: string }>`
         SELECT concat_ws(':', key_source, key_id, tmdb_season, anime_source, anime_id) AS row FROM anime_id_map ORDER BY 1`
@@ -164,5 +165,17 @@ run("merge_anime_twins", () => {
       ],
       etag: "v1"
     })
+  })
+
+  it("keeps the old id map when a new file would replace most of it", async () => {
+    const result = await inRollback(Effect.gen(function*() {
+      const sql = yield* SqlClient.SqlClient
+      const entries = (n: number) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ mal_id: i + 1, themoviedb_id: { movie: i + 1 } })))
+      yield* sql`DELETE FROM anime_id_map`
+      yield* sql`SELECT load_anime_id_map(${entries(10)}, 'v1')`
+      const shrunk = yield* sql`SELECT load_anime_id_map(${entries(5)}, 'v2')`.pipe(Effect.flip, Effect.map((e) => String(e.cause)))
+      return shrunk.includes("5 links where there were 10")
+    }))
+    expect(result).toBe(true)
   })
 })

@@ -17,8 +17,9 @@ export default Effect.gen(function*() {
   yield* sql`CREATE TABLE IF NOT EXISTS anime_id_map_source (etag text NOT NULL, loaded_at timestamptz NOT NULL DEFAULT now())`
   yield* sql.unsafe(`
     CREATE OR REPLACE FUNCTION load_anime_id_map(doc text, tag text) RETURNS int LANGUAGE plpgsql AS $$
-    DECLARE n int;
+    DECLARE n int; prev int;
     BEGIN
+      SELECT count(*) INTO prev FROM anime_id_map;
       DELETE FROM anime_id_map;
       INSERT INTO anime_id_map (key_source, key_id, tmdb_season, anime_source, anime_id)
       SELECT k.source, k.id, k.season, a.source, a.id
@@ -40,6 +41,10 @@ export default Effect.gen(function*() {
         AND a.id ~ '^[1-9][0-9]*$'
       ON CONFLICT DO NOTHING;
       GET DIAGNOSTICS n = ROW_COUNT;
+      -- The map decides which titles get merged and deleted. A file that shrinks or grows this much is broken, not updated.
+      IF prev > 0 AND (n < prev * 0.8 OR n > prev * 1.5) THEN
+        RAISE EXCEPTION 'anime id map: % links where there were %, keeping the old map', n, prev;
+      END IF;
       DELETE FROM anime_id_map_source;
       INSERT INTO anime_id_map_source (etag) VALUES (tag);
       RETURN n;
