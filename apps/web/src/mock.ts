@@ -14,6 +14,8 @@ import {
   ProviderId,
   Recommendation,
   Region,
+  ListStatus,
+  ListSyncResult,
   TraktStatus,
   WatchOptions,
   WatchSetup,
@@ -429,9 +431,34 @@ const TraktLive = HttpApiBuilder.group(MagpieApi, "trakt", (handlers) =>
   })
 )
 
+const listsConnected = new Set<"mal" | "anilist">()
+
+const ListsLive = HttpApiBuilder.group(MagpieApi, "lists", (handlers) =>
+  handlers.handleAll({
+    status: () =>
+      Effect.sync(() =>
+        (["anilist", "mal"] as const).map((service) =>
+          new ListStatus({
+            service,
+            configured: true,
+            connected: listsConnected.has(service),
+            username: listsConnected.has(service) ? "magpie-fan" : null,
+            syncedAt: listsConnected.has(service) ? new Date().toISOString() : null
+          })
+        )
+      ),
+    // Skips the service entirely: the mock sends the browser straight back to the callback route.
+    connect: ({ params }) => Effect.succeed({ url: `/${params.service}/callback?code=mock&state=mock` }),
+    callback: ({ params }) =>
+      Effect.sync(() => (listsConnected.add(params.service), new ListSyncResult({ pulled: 12, pushed: 4, added: 2, unmatched: 1, pending: 0 }))),
+    sync: () => Effect.succeed(new ListSyncResult({ pulled: 0, pushed: 0, added: 0, unmatched: 0, pending: 0 })),
+    disconnect: ({ params }) => Effect.sync(() => void listsConnected.delete(params.service))
+  })
+)
+
 const { handler } = HttpRouter.toWebHandler(
   HttpApiBuilder.layer(MagpieApi).pipe(
-    Layer.provide([AuthLive, UsersLive, DiscoverLive, LibraryLive, WatchLive, TraktLive]),
+    Layer.provide([AuthLive, UsersLive, DiscoverLive, LibraryLive, WatchLive, TraktLive, ListsLive]),
     Layer.provide(AuthenticationMock),
     Layer.provide(HttpServer.layerServices)
   ),

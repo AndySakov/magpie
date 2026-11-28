@@ -10,6 +10,7 @@ import {
   type Category,
   type ImportSource,
   type ItemId,
+  type ListService,
   type Status,
   type UserId
 } from "@magpie/contract"
@@ -188,6 +189,13 @@ export const api = {
   traktCallback: (code: string, state: string) => call((c) => c.trakt.callback({ payload: { code, state } })),
   traktSync: () => call((c) => c.trakt.sync()),
   traktDisconnect: () => call((c) => c.trakt.disconnect()),
+
+  listStatus: () => call((c) => c.lists.status()),
+  listConnect: (service: ListService) => call((c) => c.lists.connect({ params: { service } })),
+  listCallback: (service: ListService, code: string, state: string) =>
+    call((c) => c.lists.callback({ params: { service }, payload: { code, state } })),
+  listSync: () => call((c) => c.lists.sync()),
+  listDisconnect: (service: ListService) => call((c) => c.lists.disconnect({ params: { service } })),
 
   watchlist: (filter: { status?: Status; category?: Category }) => call((c) => c.library.watchlist({ query: filter })),
   updateItem: (itemId: ItemId, patch: ConstructorParameters<typeof ItemPatch>[0]) =>

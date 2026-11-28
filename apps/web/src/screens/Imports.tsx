@@ -1,9 +1,9 @@
-import type { ImportResult, ImportSource, Item, TraktStatus, UnmatchedRow } from "@magpie/contract"
+import type { ImportResult, ImportSource, Item, ListService, ListStatus, ListSyncResult, TraktStatus, UnmatchedRow } from "@magpie/contract"
 import { AnimatePresence, motion } from "motion/react"
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react"
 import { api } from "../api"
 import { readExports } from "../exports"
-import { takeTraktReturn } from "../traktReturn"
+import { takeOAuthReturn } from "../oauthReturn"
 import { Art, Icon, STATUS_LABEL, metaLine } from "../ui"
 
 type JobSource = ImportSource | "trakt"
@@ -56,8 +56,25 @@ type RunState =
   | { readonly tag: "running" }
   | { readonly tag: "failed"; readonly message: string }
   | { readonly tag: "done"; readonly result: ImportResult; readonly resolved: ReadonlyMap<number, string | null> }
+  | { readonly tag: "synced"; readonly summary: string }
 
 type Job = { readonly id: number; readonly source: JobSource | null; readonly label: string; readonly state: RunState }
+
+const LIST_WHAT: Record<ListService, string> = {
+  anilist: "Your AniList anime list. Changes here, there and on MyAnimeList stay in sync.",
+  mal: "Your MyAnimeList anime list. Changes here, there and on AniList stay in sync."
+}
+
+const syncSummary = (r: ListSyncResult) => {
+  const parts = [
+    r.pulled > 0 && `${r.pulled} updated here`,
+    r.pushed > 0 && `${r.pushed} sent to your lists`,
+    r.added > 0 && `${r.added} new to Magpie`,
+    r.unmatched > 0 && `${r.unmatched} not found`,
+    r.pending > 0 && `${r.pending} more next sync`
+  ].filter(Boolean)
+  return parts.length === 0 ? "Already in sync." : `${parts.join(", ")}.`
+}
 
 const Badge = ({ source }: { source: JobSource }) => (
   <span className="source-badge" style={{ ["--hue" as string]: SOURCE_HUE[source] }}>
@@ -75,20 +92,25 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
 
   const patch = (id: number, state: RunState) => setJobs((js) => js.map((j) => (j.id === id ? { ...j, state } : j)))
 
-  const enqueueRun = (source: JobSource, label: string, run: () => Promise<ImportResult>, after?: () => void) => {
+  const enqueueJob = (source: JobSource, label: string, run: () => Promise<RunState>, after?: () => void) => {
     const id = nextId.current++
     setJobs((js) => [...js, { id, source, label, state: { tag: "queued" } }])
     queue.current = queue.current.then(async () => {
       patch(id, { tag: "running" })
       try {
-        const result = await run()
-        patch(id, { tag: "done", result, resolved: new Map() })
+        patch(id, await run())
       } catch (e) {
         patch(id, { tag: "failed", message: (e as Error).message })
       }
       after?.()
     })
   }
+
+  const enqueueRun = (source: JobSource, label: string, run: () => Promise<ImportResult>, after?: () => void) =>
+    enqueueJob(source, label, async () => ({ tag: "done", result: await run(), resolved: new Map() }), after)
+
+  const enqueueSync = (source: ListService, label: string, run: () => Promise<ListSyncResult>, after?: () => void) =>
+    enqueueJob(source, label, async () => ({ tag: "synced", summary: syncSummary(await run()) }), after)
 
   const enqueue = (source: ImportSource, label: string, content: string, filename?: string) =>
     enqueueRun(source, label, () => api.importHistory(source, content, filename))
@@ -127,12 +149,38 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
   const [traktBusy, setTraktBusy] = useState(false)
   const refreshTrakt = () => void api.traktStatus().then(setTrakt, () => setTrakt(null))
 
+  const [lists, setLists] = useState<ReadonlyArray<ListStatus>>([])
+  const [listBusy, setListBusy] = useState(false)
+  const refreshLists = () => void api.listStatus().then(setLists, () => setLists([]))
+
   useEffect(() => {
-    const back = takeTraktReturn()
-    if (back && "error" in back) fail("trakt", "Connect", back.error)
-    else if (back) enqueueRun("trakt", "First sync", () => api.traktCallback(back.code, back.state), refreshTrakt)
-    else refreshTrakt()
+    const back = takeOAuthReturn()
+    if (back && "error" in back) fail(back.provider, "Connect", back.error)
+    else if (back?.provider === "trakt") enqueueRun("trakt", "First sync", () => api.traktCallback(back.code, back.state), refreshTrakt)
+    else if (back) {
+      const service = back.provider
+      enqueueSync(service, "First sync", () => api.listCallback(service, back.code, back.state), refreshLists)
+    }
+    if (back?.provider !== "trakt") refreshTrakt()
+    if (back?.provider !== "mal" && back?.provider !== "anilist") refreshLists()
   }, [])
+
+  const connectList = async (service: ListService) => {
+    setListBusy(true)
+    try {
+      location.assign((await api.listConnect(service)).url)
+    } catch (e) {
+      setListBusy(false)
+      fail(service, "Connect", (e as Error).message)
+    }
+  }
+
+  const disconnectList = async (service: ListService) => {
+    setListBusy(true)
+    await api.listDisconnect(service).catch((e: Error) => fail(service, "Disconnect", e.message))
+    setListBusy(false)
+    refreshLists()
+  }
 
   const connectTrakt = async () => {
     setTraktBusy(true)
@@ -242,6 +290,31 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
         </div>
       )}
 
+      {lists.filter((l) => l.configured).map((l) => (
+        <div key={l.service} className="anilist-row trakt-row">
+          <Badge source={l.service} />
+          <span className="trakt-what">
+            {l.connected
+              ? `${l.username ? `@${l.username}` : "Connected"}${l.syncedAt ? `, synced ${new Date(l.syncedAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : ""}`
+              : LIST_WHAT[l.service]}
+          </span>
+          {l.connected ? (
+            <>
+              <button type="button" className="btn" disabled={listBusy} onClick={() => enqueueSync(l.service, "Sync now", api.listSync, refreshLists)}>
+                Sync
+              </button>
+              <button type="button" className="btn btn-quiet" disabled={listBusy} onClick={() => void disconnectList(l.service)}>
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <button type="button" className="btn" disabled={listBusy} onClick={() => void connectList(l.service)}>
+              Connect
+            </button>
+          )}
+        </div>
+      ))}
+
       {jobs.length > 0 && (
         <div className="jobs">
           <AnimatePresence initial={false}>
@@ -260,10 +333,11 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
                   <span className={`job-status ${job.state.tag}`}>
                     {job.state.tag === "queued" && "Waiting"}
                     {job.state.tag === "running" && "Matching…"}
-                    {job.state.tag === "done" && <Icon.Check />}
+                    {(job.state.tag === "done" || job.state.tag === "synced") && <Icon.Check />}
                   </span>
                 </div>
                 {job.state.tag === "failed" && <p className="error-note">{job.state.message}</p>}
+                {job.state.tag === "synced" && <p className="sync-note">{job.state.summary}</p>}
                 {job.state.tag === "done" && (
                   <ResultView
                     result={job.state.result}

@@ -41,6 +41,10 @@ export default Alchemy.Stack(
     const analyticsToken = yield* Config.option(Config.Redacted("CF_ANALYTICS_TOKEN"))
     // Optional: without it the Trakt integration is hidden. Trakt sign-in uses PKCE, so no client secret is needed.
     const traktClientId = yield* Config.option(Config.String("TRAKT_CLIENT_ID"))
+    // MAL and AniList sync. Client ids are public. AniList also needs its secret: without it AniList stays hidden.
+    const malClientId = yield* Config.String("MAL_CLIENT_ID").pipe(Config.withDefault("254a6cae51f042182bbd45ca57aa884a"))
+    const aniListClientId = yield* Config.String("ANILIST_CLIENT_ID").pipe(Config.withDefault("58371"))
+    const aniListSecret = yield* Config.option(Config.Redacted("ANILIST_CLIENT_SECRET"))
     const alertTo = yield* Config.option(Config.String("ALERT_EMAIL_TO"))
     const alertFrom = yield* Config.option(Config.String("ALERT_EMAIL_FROM"))
     const mail = Option.isSome(alertTo) && Option.isSome(alertFrom)
@@ -68,11 +72,14 @@ export default Alchemy.Stack(
       // turns each from a cross-continent round trip into a local one. Pinned by region: the database hostname is shared
       // across Prisma's regions, so placing by host let Cloudflare pick Newark for a Frankfurt database.
       placement: { region: "aws:eu-central-1" },
-      crons: ["0 * * * *", "30 * * * *"],
+      crons: ["0 * * * *", "15 * * * *", "30 * * * *"],
       env: {
         ...mail,
         ...(Option.isSome(analyticsToken) ? { CF_ANALYTICS_TOKEN: analyticsToken.value } : {}),
         ...(Option.isSome(traktClientId) && traktClientId.value.trim() !== "" ? { TRAKT_CLIENT_ID: traktClientId.value.trim() } : {}),
+        MAL_CLIENT_ID: malClientId,
+        ANILIST_CLIENT_ID: aniListClientId,
+        ...(Option.isSome(aniListSecret) ? { ANILIST_CLIENT_SECRET: aniListSecret.value } : {}),
         HYPERDRIVE: db,
         AI: Cloudflare.Workers.AI(),
         RP_ID: domain,

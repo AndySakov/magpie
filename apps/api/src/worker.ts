@@ -12,6 +12,9 @@ import { RequestSql, SharedSqlLive } from "./RequestDb.ts"
 import { Tmdb } from "./Tmdb.ts"
 import { Imports } from "./Imports.ts"
 import { Library } from "./Library.ts"
+import { Enrich } from "./Enrich.ts"
+import { ListApi } from "./ListApi.ts"
+import { ListSync } from "./ListSync.ts"
 import { Trakt } from "./Trakt.ts"
 import { TraktApi } from "./TraktApi.ts"
 
@@ -70,6 +73,17 @@ const trakt = Trakt.layer.pipe(
   Layer.provide(SharedSqlLive)
 )
 
+// MAL and AniList sync on their own trigger too, for the same reason.
+const LIST_CRON = "15 * * * *"
+const LIST_BUDGET = 40
+
+const lists = (env: Env) =>
+  ListSync.layer.pipe(
+    Layer.provide([Library.layer, Enrich.layer.pipe(Layer.provide(Embedder.workersAi(env.AI)))]),
+    Layer.provide(ListApi.layer),
+    Layer.provide(SharedSqlLive)
+  )
+
 // Database time per request, readable in the browser's network panel and through PerformanceResourceTiming.
 const timings = () => {
   const spans: Array<Tracer.NativeSpan> = []
@@ -108,6 +122,11 @@ export default {
           ? Effect.flatMap(Effect.service(Trakt), (t) => t.syncDue(TRAKT_BUDGET)).pipe(
             Effect.flatMap((r) => Effect.log(`trakt: synced ${r.users} users with ${r.requests} requests`)),
             Effect.provide(trakt)
+          )
+          : controller.cron === LIST_CRON
+          ? Effect.flatMap(Effect.service(ListSync), (l) => l.syncDue(LIST_BUDGET)).pipe(
+            Effect.flatMap((r) => Effect.log(`lists: synced ${r.users} users with ${r.requests} requests`)),
+            Effect.provide(lists(env))
           )
           : Effect.flatMap(Effect.service(Daily), (d) => d.run(new Date(controller.scheduledTime))).pipe(Effect.provide(daily(env)))
         ).pipe(Effect.provideService(RequestSql, db))

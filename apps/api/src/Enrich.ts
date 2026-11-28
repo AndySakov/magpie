@@ -78,9 +78,26 @@ const AniListMedia = Schema.Struct({
 const AniListPage = Schema.Struct({
   data: Schema.Struct({ Page: Schema.Struct({ media: Schema.Array(AniListMedia) }) })
 })
+const AniListById = Schema.Struct({
+  data: Schema.Struct({
+    byId: Schema.optional(Schema.Struct({ media: Schema.Array(AniListMedia) })),
+    byMal: Schema.optional(Schema.Struct({ media: Schema.Array(AniListMedia) }))
+  })
+})
+const ANILIST_MEDIA_FIELDS = `id idMal title { romaji english } startDate { year } genres episodes format isAdult description(asHtml: false)
+  averageScore popularity coverImage { large } studios(isMain: true) { nodes { name } }`
+// AniList pages hold at most 50 entries.
+export const ANILIST_PAGE = 50
+
 const ANILIST_QUERY = `query ($q: String, $n: Int) { Page(perPage: $n) { media(search: $q, type: ANIME, sort: SEARCH_MATCH) {
-  id idMal title { romaji english } startDate { year } genres episodes format isAdult description(asHtml: false)
-  averageScore popularity coverImage { large } studios(isMain: true) { nodes { name } } } } }`
+  ${ANILIST_MEDIA_FIELDS} } } }`
+// An empty id_in is ignored rather than matching nothing, so each half is only asked for when it has ids.
+const aniListByIdQuery = (anilist: boolean, mal: boolean) => {
+  const vars = [anilist ? "$ids: [Int]" : "", mal ? "$mal: [Int]" : ""].filter(Boolean).join(", ")
+  const byId = anilist ? `byId: Page(perPage: ${ANILIST_PAGE}) { media(id_in: $ids, type: ANIME) { ${ANILIST_MEDIA_FIELDS} } }` : ""
+  const byMal = mal ? `byMal: Page(perPage: ${ANILIST_PAGE}) { media(idMal_in: $mal, type: ANIME) { ${ANILIST_MEDIA_FIELDS} } }` : ""
+  return `query (${vars}) { ${byId} ${byMal} }`
+}
 
 const OpenLibraryDoc = Schema.Struct({
   key: Schema.String,
@@ -204,6 +221,11 @@ const matchRank = (title: string, originalTitle: string | null, q: string) => {
 export class Enrich extends Context.Service<Enrich, {
   /** Looks a query up in the external catalogues and stores anything new. Returns what it found, new or not. */
   search(q: string, category: Category | null, showMature: boolean): Effect.Effect<ReadonlyArray<Item>>
+  /**
+   * Adds anime to the catalog by AniList or MAL id, looked up on AniList in one request of up to ANILIST_PAGE of each.
+   * Returns how many titles were new.
+   */
+  anime(ids: { readonly anilist: ReadonlyArray<number>; readonly mal: ReadonlyArray<number> }): Effect.Effect<number>
 }>()("magpie/Enrich") {
   static readonly layer = Layer.effect(
     Enrich,
@@ -346,7 +368,28 @@ export class Enrich extends Context.Service<Enrich, {
         })
       }, Effect.orDie)
 
-      return Enrich.of({ search })
+      const anime = Effect.fn("Enrich.anime")(function*(ids: { readonly anilist: ReadonlyArray<number>; readonly mal: ReadonlyArray<number> }) {
+        const anilist = ids.anilist.slice(0, ANILIST_PAGE)
+        const mal = ids.mal.slice(0, ANILIST_PAGE)
+        if (anilist.length === 0 && mal.length === 0) return 0
+        const found = yield* getJson(AniListById, "https://graphql.anilist.co", {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({
+            query: aniListByIdQuery(anilist.length > 0, mal.length > 0),
+            variables: { ...(anilist.length > 0 ? { ids: anilist } : {}), ...(mal.length > 0 ? { mal } : {}) }
+          })
+        })
+        if (Option.isNone(found)) return 0
+        const media = [...(found.value.data.byId?.media ?? []), ...(found.value.data.byMal?.media ?? [])]
+        const candidates = media.map(fromAniList).filter((c): c is Candidate => c !== null)
+        const persisted = yield* Effect.forEach(candidates, persist, { concurrency: 4 }).pipe(Effect.orDie)
+        const inserted = persisted.flatMap((p) => p.inserted ? [p.id] : [])
+        yield* embedder.embedItems(inserted)
+        return inserted.length
+      })
+
+      return Enrich.of({ search, anime })
     })
   )
 }

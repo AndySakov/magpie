@@ -177,10 +177,35 @@ export class TraktStatus extends Schema.Class<TraktStatus>("TraktStatus")({
   syncedAt: Schema.NullOr(Schema.String)
 }) {}
 
+export const ListService = Schema.Literals(["mal", "anilist"])
+export type ListService = typeof ListService.Type
+
+export class ListStatus extends Schema.Class<ListStatus>("ListStatus")({
+  service: ListService,
+  // False when this Magpie has no app configured for the service.
+  configured: Schema.Boolean,
+  connected: Schema.Boolean,
+  username: Schema.NullOr(Schema.String),
+  syncedAt: Schema.NullOr(Schema.String)
+}) {}
+
+export class ListSyncResult extends Schema.Class<ListSyncResult>("ListSyncResult")({
+  // Titles changed in Magpie from a list, and titles changed on a list from Magpie or the other list.
+  pulled: Schema.Number,
+  pushed: Schema.Number,
+  // Titles added to the catalog because a list had them and Magpie didn't.
+  added: Schema.Number,
+  // List entries that match no title, even after looking them up on AniList.
+  unmatched: Schema.Number,
+  // Changes left for the next sync because this one reached its request budget.
+  pending: Schema.Number
+}) {}
+
 export class UserNotFound extends Schema.TaggedError<UserNotFound>()("UserNotFound", {}) {}
 export class ItemNotFound extends Schema.TaggedError<ItemNotFound>()("ItemNotFound", {}) {}
 export class ImportFailed extends Schema.TaggedError<ImportFailed>()("ImportFailed", { message: Schema.String }) {}
 export class TraktFailed extends Schema.TaggedError<TraktFailed>()("TraktFailed", { message: Schema.String }) {}
+export class ListFailed extends Schema.TaggedError<ListFailed>()("ListFailed", { message: Schema.String }) {}
 export class Unauthenticated extends Schema.TaggedError<Unauthenticated>()("Unauthenticated", {}) {}
 export class NotAdmin extends Schema.TaggedError<NotAdmin>()("NotAdmin", {}) {}
 export class InviteInvalid extends Schema.TaggedError<InviteInvalid>()("InviteInvalid", {}) {}
@@ -336,6 +361,29 @@ export class TraktGroup extends HttpApiGroup.make("trakt")
   )
   .middleware(Authentication) {}
 
+const List = ListFailed.pipe(HttpApiSchema.status(400))
+
+export class ListsGroup extends HttpApiGroup.make("lists")
+  .add(
+    HttpApiEndpoint.get("status", "/me/lists", { success: Schema.Array(ListStatus) }),
+    // Starts sign-in: returns the service's authorize URL to send the browser to.
+    HttpApiEndpoint.post("connect", "/me/lists/:service/connect", {
+      params: { service: ListService },
+      success: Schema.Struct({ url: Schema.String }),
+      error: List
+    }),
+    // Finishes sign-in with the code the service sent to /<service>/callback, then syncs.
+    HttpApiEndpoint.post("callback", "/me/lists/:service/callback", {
+      params: { service: ListService },
+      payload: Schema.Struct({ code: Schema.String, state: Schema.String }),
+      success: ListSyncResult,
+      error: List
+    }),
+    HttpApiEndpoint.post("sync", "/me/lists/sync", { success: ListSyncResult, error: List }),
+    HttpApiEndpoint.delete("disconnect", "/me/lists/:service", { params: { service: ListService }, success: Schema.Void })
+  )
+  .middleware(Authentication) {}
+
 export class MagpieApi extends HttpApi.make("magpie")
   .add(AuthGroup)
   .add(UsersGroup)
@@ -343,4 +391,5 @@ export class MagpieApi extends HttpApi.make("magpie")
   .add(LibraryGroup)
   .add(WatchGroup)
   .add(TraktGroup)
+  .add(ListsGroup)
   .prefix("/api") {}
