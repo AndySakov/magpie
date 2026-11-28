@@ -422,6 +422,11 @@ p {
   font-size: 0.9rem;
 }
 
+.sync-note {
+  color: var(--ink-2);
+  font-size: 0.9rem;
+}
+
 /* ---------- category tabs ---------- */
 
 .cat-tabs {

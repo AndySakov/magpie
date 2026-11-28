@@ -30,6 +30,8 @@ export interface EventSource {
   readonly source: string
   readonly sourceEventId: string
   readonly occurredAt?: Date
+  /** List sync: the newest edit wins, so the change applies as given instead of only moving forward like an import. */
+  readonly exact?: boolean
 }
 
 interface UserItemRow extends ItemRow {
@@ -95,7 +97,7 @@ export class Library extends Context.Service<Library, {
             status = CASE
               WHEN ${change.status === undefined} THEN user_item.status
               -- Imports only move a title forward (want, then in progress or dropped, then finished). Manual edits can go anywhere.
-              WHEN ${origin !== undefined}
+              WHEN ${origin !== undefined && !origin.exact}
                 AND (CASE user_item.status WHEN 'want' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'dropped' THEN 2 WHEN 'finished' THEN 3 ELSE 0 END)
                   > (CASE EXCLUDED.status WHEN 'want' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'dropped' THEN 2 WHEN 'finished' THEN 3 ELSE 0 END)
                 THEN user_item.status
@@ -103,7 +105,7 @@ export class Library extends Context.Service<Library, {
             rating = CASE WHEN ${change.rating !== undefined} THEN EXCLUDED.rating ELSE user_item.rating END,
             progress = CASE
               WHEN ${change.progress === undefined} THEN user_item.progress
-              WHEN ${origin !== undefined} THEN GREATEST(user_item.progress, EXCLUDED.progress)
+              WHEN ${origin !== undefined && !origin.exact} THEN GREATEST(user_item.progress, EXCLUDED.progress)
               ELSE EXCLUDED.progress END,
             updated_at = GREATEST(user_item.updated_at, EXCLUDED.updated_at)`
       })

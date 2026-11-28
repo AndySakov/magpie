@@ -25,6 +25,8 @@ import { Users } from "./Users.ts"
 import { Enrich } from "./Enrich.ts"
 import { Availability } from "./Availability.ts"
 import { Tmdb } from "./Tmdb.ts"
+import { ListApi } from "./ListApi.ts"
+import { ListSync } from "./ListSync.ts"
 import { Trakt } from "./Trakt.ts"
 import { TraktApi } from "./TraktApi.ts"
 
@@ -228,6 +230,22 @@ const TraktHandlers = HttpApiBuilder.group(
   })
 )
 
+const ListsHandlers = HttpApiBuilder.group(
+  MagpieApi,
+  "lists",
+  Effect.fn(function*(handlers) {
+    const lists = yield* ListSync
+    const me = Effect.service(CurrentUser)
+    return handlers.handleAll({
+      status: () => Effect.flatMap(me, (u) => lists.status(u.id)),
+      connect: ({ params }) => Effect.flatMap(me, (u) => lists.connect(u.id, params.service)),
+      callback: ({ params, payload }) => Effect.flatMap(me, (u) => lists.callback(u.id, params.service, payload.code, payload.state)),
+      sync: () => Effect.flatMap(me, (u) => lists.sync(u.id)),
+      disconnect: ({ params }) => Effect.flatMap(me, (u) => lists.disconnect(u.id, params.service))
+    })
+  })
+)
+
 const ImportsLive = Imports.layer.pipe(Layer.provideMerge(Library.layer))
 
 const Services = Layer.mergeAll(
@@ -237,11 +255,12 @@ const Services = Layer.mergeAll(
   Availability.layer,
   Enrich.layer,
   ImportsLive,
-  Trakt.layer.pipe(Layer.provide(ImportsLive))
+  Trakt.layer.pipe(Layer.provide(ImportsLive)),
+  ListSync.layer.pipe(Layer.provide([Library.layer, Enrich.layer]))
 )
 
 export const ApiLive = HttpApiBuilder.layer(MagpieApi, { openapiPath: "/api/openapi.json" }).pipe(
-  Layer.provide([AuthHandlers, UsersHandlers, DiscoverHandlers, LibraryHandlers, WatchHandlers, TraktHandlers]),
+  Layer.provide([AuthHandlers, UsersHandlers, DiscoverHandlers, LibraryHandlers, WatchHandlers, TraktHandlers, ListsHandlers]),
   Layer.provide(Services),
-  Layer.provide([Tmdb.layer, TraktApi.layer])
+  Layer.provide([Tmdb.layer, TraktApi.layer, ListApi.layer])
 )
