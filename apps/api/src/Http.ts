@@ -116,7 +116,7 @@ const DiscoverHandlers = HttpApiBuilder.group(
       searchFurther: ({ payload }) =>
         mine((me) =>
           Effect.flatMap(users.preferences(me.id), (prefs) =>
-            enrich.search(payload.q, (payload.category ?? null) as Category | null, prefs.filters.showMature)
+            enrich.search(payload.q, (payload.category ?? null) as Category | null, prefs.filters.showMature, payload.anilist)
           )
         ),
       genres: ({ query }) =>

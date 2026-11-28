@@ -175,8 +175,12 @@ export const api = {
   creators: (q: string) => call((c) => c.discover.creators({ query: { q } })),
   search: (q: string, category: Category | null) =>
     call((c) => c.discover.search({ query: category === null ? { q } : { q, category } })),
-  searchFurther: (q: string, category: Category | null) =>
-    call((c) => c.discover.searchFurther({ payload: new SearchFurther(category === null ? { q } : { q, category }) })),
+  searchFurther: (q: string, category: Category | null, anilist?: unknown) =>
+    call((c) =>
+      c.discover.searchFurther({
+        payload: new SearchFurther({ q, ...(category !== null ? { category } : {}), ...(anilist !== undefined ? { anilist } : {}) })
+      })
+    ),
   calibration: (category: Category, limit?: number) => call((c) => c.discover.calibration({ query: withLimit(category, limit) })),
   deck: (category: Category, limit?: number) => call((c) => c.discover.deck({ query: withLimit(category, limit) })),
   feedback: (itemId: ItemId, kind: Feedback["kind"], rating?: number) =>

@@ -78,8 +78,6 @@ const AniListMedia = Schema.Struct({
 const AniListPage = Schema.Struct({
   data: Schema.Struct({ Page: Schema.Struct({ media: Schema.Array(AniListMedia) }) })
 })
-const ANILIST_QUERY = `query ($q: String, $n: Int) { Page(perPage: $n) { media(search: $q, type: ANIME, sort: SEARCH_MATCH) {
-  ${ANILIST_MEDIA_FIELDS} } } }`
 const OpenLibraryDoc = Schema.Struct({
   key: Schema.String,
   title: Schema.String,
@@ -201,8 +199,11 @@ const matchRank = (title: string, originalTitle: string | null, q: string) => {
 }
 
 export class Enrich extends Context.Service<Enrich, {
-  /** Looks a query up in the external catalogues and stores anything new. Returns what it found, new or not. */
-  search(q: string, category: Category | null, showMature: boolean): Effect.Effect<ReadonlyArray<Item>>
+  /**
+   * Looks a query up at TMDB and Open Library, takes anime from the AniList reply the browser sends, and stores anything
+   * new. Returns what it found, new or not.
+   */
+  search(q: string, category: Category | null, showMature: boolean, aniListReply?: unknown): Effect.Effect<ReadonlyArray<Item>>
   /** Adds AniList media the browser fetched to the catalog, skipping anything that doesn't parse. Returns how many were new. */
   persistAniList(media: ReadonlyArray<unknown>): Effect.Effect<number>
 }>()("magpie/Enrich") {
@@ -247,12 +248,13 @@ export class Enrich extends Context.Service<Enrich, {
         )
       }
 
-      const anilist = (q: string) =>
-        getJson(AniListPage, "https://graphql.anilist.co", {
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify({ query: ANILIST_QUERY, variables: { q, n: PER_SOURCE } })
-        }).pipe(Effect.map(Option.map((page) => page.data.Page.media.map(fromAniList).filter((c): c is Candidate => c !== null))))
+      // AniList blocks Magpie's server, so the browser runs the search and sends AniList's reply.
+      const anilist = (reply: unknown) =>
+        Effect.succeed(
+          reply === undefined ? Option.none() : Schema.decodeUnknownOption(AniListPage)(reply).pipe(
+            Option.map((page) => page.data.Page.media.slice(0, PER_SOURCE).map(fromAniList).filter((c): c is Candidate => c !== null))
+          )
+        )
 
       const openLibrary = (q: string) =>
         getJson(
@@ -261,17 +263,17 @@ export class Enrich extends Context.Service<Enrich, {
           { headers: { accept: "application/json", "user-agent": "Magpie/1.0 (friends-only recommendations)" } }
         ).pipe(Effect.map(Option.map((page) => page.docs.map(fromOpenLibrary).filter((c): c is Candidate => c !== null))))
 
-      const lookups = (q: string, category: Category | null) => {
+      const lookups = (q: string, category: Category | null, aniListReply: unknown) => {
         switch (category) {
           case "movie":
           case "tv":
             return [tmdb(q, category)]
           case "anime":
-            return [anilist(q)]
+            return [anilist(aniListReply)]
           case "book":
             return [openLibrary(q)]
           case null:
-            return [tmdb(q, "multi"), anilist(q), openLibrary(q)]
+            return [tmdb(q, "multi"), anilist(aniListReply), openLibrary(q)]
         }
       }
 
@@ -316,14 +318,14 @@ export class Enrich extends Context.Service<Enrich, {
           return { id, inserted: true }
         }))
 
-      const search = Effect.fn("Enrich.search")(function*(q: string, category: Category | null, showMature: boolean) {
+      const search = Effect.fn("Enrich.search")(function*(q: string, category: Category | null, showMature: boolean, aniListReply?: unknown) {
         const query = q.trim().toLowerCase()
         const key = `${category ?? "all"}:${query}`
         const fresh = yield* sql<{ query: string }>`
           SELECT query FROM search_enrichment WHERE query = ${key} AND searched_at > now() - make_interval(days => ${CACHE_DAYS})`
         if (fresh.length > 0) return []
 
-        const results = yield* Effect.all(lookups(query, category), { concurrency: "unbounded" })
+        const results = yield* Effect.all(lookups(query, category, aniListReply), { concurrency: "unbounded" })
         if (results.every(Option.isNone)) return []
         const candidates = results
           .flatMap((r) => Option.getOrElse(r, () => []))
@@ -334,9 +336,12 @@ export class Enrich extends Context.Service<Enrich, {
         const persisted = yield* Effect.forEach(candidates, ({ c }) => persist(c), { concurrency: 4 })
         yield* embedder.embedItems(persisted.flatMap((p) => p.inserted ? [p.id] : []))
         const ids = persisted.map((p) => p.id)
-        yield* sql`
-          INSERT INTO search_enrichment (query) VALUES (${key})
-          ON CONFLICT (query) DO UPDATE SET searched_at = now()`
+        // A source that didn't answer gets asked again next time.
+        if (results.every(Option.isSome)) {
+          yield* sql`
+            INSERT INTO search_enrichment (query) VALUES (${key})
+            ON CONFLICT (query) DO UPDATE SET searched_at = now()`
+        }
         if (ids.length === 0) return []
 
         const rows = yield* sql.unsafe<ItemRow>(`SELECT ${ITEM_COLUMNS} FROM item i WHERE i.id = ANY($1::bigint[])`, [ids])
