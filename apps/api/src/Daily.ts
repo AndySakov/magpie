@@ -185,6 +185,11 @@ export class Daily extends Context.Service<Daily, {
             yield* embedMissing.pipe(Effect.catchCause((c) => Effect.logError("embedding sweep failed", c)))
             yield* rankFresh.pipe(Effect.catchCause((c) => Effect.logError("ranking failed", c)))
           }
+          // Search keeps adding films and shows from TMDB, some of them anime: fold those into anime before the sweep maps offers.
+          yield* sql<{ merged: number; refiled: number }>`SELECT * FROM merge_anime_twins()`.pipe(
+            Effect.tap(([r]) => (r && (r.merged > 0 || r.refiled > 0) ? Effect.log(`anime twins: merged ${r.merged}, refiled ${r.refiled}`) : Effect.void)),
+            Effect.catchCause((c) => Effect.logError("anime twin merge failed", c))
+          )
           yield* availability.sweep(SWEEP_BUDGET).pipe(
             Effect.tap((r) => Effect.log(`availability sweep: ${r.requests} requests, ${r.finished} lists finished`)),
             Effect.catchCause((c) => Effect.logError("availability sweep failed", c))

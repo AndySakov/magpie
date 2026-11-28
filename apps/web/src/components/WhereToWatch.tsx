@@ -27,7 +27,7 @@ const localRegion = () => {
   return null
 }
 
-const watchable = (item: Item) => item.category === "movie" || item.category === "tv"
+const watchable = (item: Item) => item.category === "movie" || item.category === "tv" || item.category === "anime"
 
 function Logo({ provider }: { provider: Provider }) {
   return provider.logoUrl ? <img className="provider-logo" src={provider.logoUrl} alt="" loading="lazy" /> : null
@@ -186,6 +186,8 @@ export function WhereToWatch({ item }: { item: Item }) {
     )
   }
   const options = state.tag === "done" ? state.options : null
+  // Only anime that came from TMDB has offers to look up; for the rest there is nothing to say.
+  if (state.tag === "done" && options === null && item.category === "anime") return null
   const groups = options
     ? ([
       ["Stream", options.stream],
