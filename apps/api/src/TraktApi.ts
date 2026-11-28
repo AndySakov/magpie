@@ -2,6 +2,29 @@ import { Config, Context, Data, Effect, Layer, Option, Schema } from "effect"
 
 export class TraktError extends Data.TaggedError("TraktError")<{ readonly message: string; readonly status?: number }> {}
 
+// A 429 that clears within this many seconds is waited out once; a longer one fails with when to try again.
+const SHORT_WAIT_S = 10
+
+const retryAfter = (r: Response) => {
+  if (r.status !== 429) return null
+  const s = Number(r.headers.get("retry-after"))
+  return Number.isFinite(s) && s >= 0 ? s : null
+}
+
+/** Trakt names the limit it applied in X-Ratelimit, e.g. {"name":"AUTHED_API_GET_LIMIT","until":"..."}. */
+export const rateLimited = (headers: Headers) => {
+  let name: string | null = null
+  try {
+    const limit = JSON.parse(headers.get("x-ratelimit") ?? "null") as { name?: unknown } | null
+    name = typeof limit?.name === "string" ? limit.name : null
+  } catch {
+    // Not JSON: say nothing about which limit.
+  }
+  const s = Number(headers.get("retry-after"))
+  const when = Number.isFinite(s) && s > 0 ? ` Try again in ${s < 90 ? `${Math.ceil(s)} seconds` : `${Math.ceil(s / 60)} minutes`}.` : " Try again later."
+  return `Trakt is limiting Magpie's requests${name ? ` (${name})` : ""}.${when}`
+}
+
 const AUTH = "https://auth.trakt.tv"
 const API = "https://api.trakt.tv"
 // Trakt caps page sizes per endpoint (often 250) and clamps larger values.
@@ -51,8 +74,14 @@ export class TraktApi extends Context.Service<TraktApi, {
       const request = (url: string, init: RequestInit) =>
         Effect.tryPromise({
           try: async () => {
-            const r = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) })
+            let r = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) })
+            const wait = retryAfter(r)
+            if (wait !== null && wait <= SHORT_WAIT_S) {
+              await new Promise((done) => setTimeout(done, wait * 1000))
+              r = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) })
+            }
             const text = await r.text()
+            if (r.status === 429) throw new TraktError({ message: rateLimited(r.headers), status: 429 })
             if (!r.ok) throw new TraktError({ message: `Trakt ${r.status} on ${new URL(url).pathname}`, status: r.status })
             return { body: text ? (JSON.parse(text) as unknown) : null, headers: r.headers }
           },
