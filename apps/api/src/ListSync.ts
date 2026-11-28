@@ -1,8 +1,19 @@
-import { type ItemId, ListFailed, type ListService, ListStatus, ListSyncResult, type Status, type UserId } from "@magpie/contract"
-import { Context, Effect, Layer, Result } from "effect"
+import {
+  type ItemId,
+  ListFailed,
+  type ListService,
+  ListStatus,
+  ListSyncDone,
+  ListSyncNeedsMedia,
+  type ListSyncReply,
+  ListSyncResult,
+  type Status,
+  type UserId
+} from "@magpie/contract"
+import { Context, Effect, Layer, Result, Schema } from "effect"
 import { SqlClient } from "effect/sql"
-import { ANILIST_PAGE, Enrich } from "./Enrich.ts"
-import { Budget, ListApi, type ListError, type ListState, type RemoteEntry, type Tokens } from "./ListApi.ts"
+import { Enrich } from "./Enrich.ts"
+import { AniListLists, aniListEntries, aniListWrites, Budget, ListApi, type ListError, type ListState, type RemoteEntry } from "./ListApi.ts"
 import { type Entry, Library } from "./Library.ts"
 
 export const SERVICES: ReadonlyArray<ListService> = ["anilist", "mal"]
@@ -14,6 +25,27 @@ const OAUTH_TTL = "15 minutes"
 const REQUEST_BUDGET = 45
 // What a usual sync needs: a token check and one list read per service, plus a few writes.
 const PER_USER_RESERVE = 8
+// MAL titles the browser is asked to look up on AniList in one sync, a page of 50 per request.
+const MAX_LOOKUP = 500
+
+/** What the browser read from AniList. Null when the server syncs on its own (the cron), which leaves AniList out. */
+export interface AniListInput {
+  readonly anilist?: unknown
+  readonly media?: ReadonlyArray<unknown> | undefined
+}
+
+/** Each entry's raw media object, which the catalog stores when it lacks the title. */
+const rawMedia = (reply: unknown): Map<number, unknown> => {
+  const out = new Map<number, unknown>()
+  const lists = (reply as { data?: { MediaListCollection?: { lists?: ReadonlyArray<{ entries?: ReadonlyArray<{ mediaId?: unknown; media?: unknown }> }> } } })
+    ?.data?.MediaListCollection?.lists ?? []
+  for (const l of lists) {
+    for (const e of l.entries ?? []) {
+      if (typeof e.mediaId === "number" && (e.media as { id?: unknown } | null)?.id === e.mediaId) out.set(e.mediaId, e.media)
+    }
+  }
+  return out
+}
 
 const same = (a: ListState, b: ListState) =>
   a.status === b.status && (a.rating ?? 0) === (b.rating ?? 0) && (a.progress ?? 0) === (b.progress ?? 0)
@@ -67,9 +99,12 @@ interface Connection {
 export class ListSync extends Context.Service<ListSync, {
   status(userId: UserId): Effect.Effect<ReadonlyArray<ListStatus>>
   connect(userId: UserId, service: ListService): Effect.Effect<{ readonly url: string }, ListFailed>
-  callback(userId: UserId, service: ListService, code: string, state: string): Effect.Effect<ListSyncResult, ListFailed>
-  /** Syncs Magpie with every list the user connected. */
-  sync(userId: UserId): Effect.Effect<ListSyncResult, ListFailed>
+  /** Finishes MAL sign-in. */
+  callback(userId: UserId, service: ListService, code: string, state: string): Effect.Effect<void, ListFailed>
+  saveAniListToken(userId: UserId, accessToken: string, username: string, expiresIn: number | null): Effect.Effect<void>
+  aniListToken(userId: UserId): Effect.Effect<{ readonly accessToken: string; readonly username: string }, ListFailed>
+  /** Syncs Magpie with MAL and, given what the browser read from AniList, with AniList. */
+  sync(userId: UserId, input: AniListInput): Effect.Effect<ListSyncReply, ListFailed>
   disconnect(userId: UserId, service: ListService): Effect.Effect<void>
   /** Cron: syncs connected users, least recently checked first, within `budget` requests. */
   syncDue(budget: number): Effect.Effect<{ readonly users: number; readonly requests: number }>
@@ -109,15 +144,12 @@ export class ListSync extends Context.Service<ListSync, {
         yield* sql`
           INSERT INTO list_oauth (user_id, service, state, verifier) VALUES (${userId}::uuid, ${service}, ${state}, ${verifier})
           ON CONFLICT (user_id, service) DO UPDATE SET state = EXCLUDED.state, verifier = EXCLUDED.verifier, created_at = now()`.pipe(Effect.orDie)
-        return { url: api[service].authorizeUrl(state, verifier) }
+        return { url: service === "anilist" ? api.anilist.authorizeUrl() : api.mal.authorizeUrl(state, verifier) }
       })
 
-      const save = (userId: UserId, service: ListService, t: Tokens) =>
-        sql`UPDATE list_connection SET access_token = ${t.accessToken}, refresh_token = ${t.refreshToken}, expires_at = ${t.expiresAt}
-            WHERE user_id::text = ${userId} AND service = ${service}`.pipe(Effect.orDie)
-
       // Single-use refresh tokens: the row lock stops the cron and a manual sync from both spending the same one.
-      const accessToken = Effect.fn(function*(userId: UserId, service: ListService, budget: Budget) {
+      const malToken = Effect.fn(function*(userId: UserId, budget: Budget) {
+        const service = "mal"
         return yield* sql.withTransaction(Effect.gen(function*() {
           const [c] = yield* sql<{ access_token: string; refresh_token: string | null; expires_at: Date | null }>`
             SELECT access_token, refresh_token, expires_at FROM list_connection
@@ -125,23 +157,34 @@ export class ListSync extends Context.Service<ListSync, {
           if (!c) return yield* new ListFailed({ message: `Connect ${NAME[service]} first.` })
           if (c.expires_at === null || new Date(c.expires_at).getTime() - Date.now() > REFRESH_MARGIN_MS) return c.access_token
           if (c.refresh_token === null) return yield* new ListFailed({ message: `${NAME[service]} sign-in expired. Connect ${NAME[service]} again.` })
-          const fresh = yield* api[service].refresh(c.refresh_token, budget).pipe(Effect.mapError(failed(service)))
-          yield* save(userId, service, fresh)
+          const fresh = yield* api.mal.refresh(c.refresh_token, budget).pipe(Effect.mapError(failed(service)))
+          yield* sql`UPDATE list_connection SET access_token = ${fresh.accessToken}, refresh_token = ${fresh.refreshToken}, expires_at = ${fresh.expiresAt}
+                     WHERE user_id::text = ${userId} AND service = 'mal'`.pipe(Effect.orDie)
           return fresh.accessToken
         })).pipe(Effect.catchTag("SqlError", Effect.die))
       })
 
-      const syncMetered = Effect.fn("ListSync.sync")(function*(userId: UserId, budget: Budget) {
+      const syncMetered = Effect.fn("ListSync.sync")(function*(userId: UserId, budget: Budget, input: AniListInput | null) {
+        const done = (result: ListSyncResult, anilistWrites: ReadonlyArray<string> = []) => new ListSyncDone({ result, anilistWrites })
         const connections = (yield* sql<Connection>`
           SELECT service, access_token, refresh_token, expires_at, skipped FROM list_connection
-          WHERE user_id::text = ${userId}`.pipe(Effect.orDie)).filter((c) => api[c.service].configured)
-        if (connections.length === 0) return new ListSyncResult({ pulled: 0, pushed: 0, added: 0, unmatched: 0, pending: 0 })
+          WHERE user_id::text = ${userId}`.pipe(Effect.orDie))
+          .filter((c) => api[c.service].configured && (c.service === "mal" || input?.anilist !== undefined))
+        if (connections.length === 0) return done(new ListSyncResult({ pulled: 0, pushed: 0, added: 0, unmatched: 0, pending: 0 }))
 
-        const lists: Partial<Record<ListService, { readonly token: string; readonly entries: ReadonlyArray<RemoteEntry> }>> = {}
+        const lists: Partial<Record<ListService, { readonly token: string | null; readonly entries: ReadonlyArray<RemoteEntry> }>> = {}
+        let aniListMedia = new Map<number, unknown>()
         for (const c of connections) {
-          const token = yield* accessToken(userId, c.service, budget)
-          const entries = yield* api[c.service].list(token, budget).pipe(Effect.mapError(failed(c.service)))
-          lists[c.service] = { token, entries }
+          if (c.service === "mal") {
+            const token = yield* malToken(userId, budget)
+            lists.mal = { token, entries: yield* api.mal.list(token, budget).pipe(Effect.mapError(failed("mal"))) }
+          } else {
+            const reply = yield* Schema.decodeUnknownEffect(AniListLists)(input!.anilist).pipe(
+              Effect.mapError(() => new ListFailed({ message: "AniList sent a list Magpie can't read. Try again." }))
+            )
+            lists.anilist = { token: null, entries: aniListEntries(reply) }
+            aniListMedia = rawMedia(input!.anilist)
+          }
         }
         const connected = connections.map((c) => c.service)
         const skipped = new Set(connections.flatMap((c) => c.skipped))
@@ -163,19 +206,26 @@ export class ListSync extends Context.Service<ListSync, {
         const itemOf = (found: Map<string, number>, service: ListService, e: RemoteEntry) =>
           keysOf(service, e).map((k) => found.get(`${k.source}:${k.id}`)).find((id) => id !== undefined)
 
-        // Titles a list has and the catalog doesn't: look them up on AniList, one request per page of ids.
+        // Titles a list has and the catalog doesn't. AniList entries carry their media; MAL ids the browser looks up on AniList.
         let found = yield* lookup()
         const missing = remoteEntries.filter(({ service, entry }) => itemOf(found, service, entry) === undefined && !skipped.has(`${service}:${entry.id}`))
-        let added = 0
-        const missingAniList = missing.filter((m) => m.service === "anilist").map((m) => m.entry.id)
-        const missingMal = missing.filter((m) => m.service === "mal").map((m) => m.entry.id)
-        for (let i = 0; i < Math.max(missingAniList.length, missingMal.length) && budget.left > 0; i += ANILIST_PAGE) {
-          yield* budget.take.pipe(Effect.orDie)
-          added += yield* enrich.anime({ anilist: missingAniList.slice(i, i + ANILIST_PAGE), mal: missingMal.slice(i, i + ANILIST_PAGE) })
-        }
-        if (missing.length > 0) found = yield* lookup()
+        const missingMal = missing.filter((m) => m.service === "mal").map((m) => m.entry.id).slice(0, MAX_LOOKUP)
+        if (input !== null && input.media === undefined && missingMal.length > 0) return new ListSyncNeedsMedia({ mal: missingMal })
+        // The browser's media goes into the shared catalog, so only titles this sync is missing are taken.
+        const asked = new Set<unknown>(missingMal)
+        const media = [
+          ...missing.filter((m) => m.service === "anilist").flatMap((m) => (aniListMedia.has(m.entry.id) ? [aniListMedia.get(m.entry.id)] : [])),
+          ...(input?.media ?? []).filter((m) => asked.has((m as { idMal?: unknown } | null)?.idMal)).slice(0, MAX_LOOKUP)
+        ]
+        const added = media.length === 0 ? 0 : yield* enrich.persistAniList(media)
+        if (added > 0) found = yield* lookup()
         const unmatched = remoteEntries.filter(({ service, entry }) => itemOf(found, service, entry) === undefined)
-        const newlySkipped = unmatched.map(({ service, entry }) => `${service}:${entry.id}`).filter((k) => !skipped.has(k))
+        // A title is skipped from now on only once AniList has been asked about it.
+        const lookedUp = new Set(input?.media !== undefined ? missingMal : [])
+        const newlySkipped = unmatched
+          .filter(({ service, entry }) => service === "anilist" || lookedUp.has(entry.id))
+          .map(({ service, entry }) => `${service}:${entry.id}`)
+          .filter((k) => !skipped.has(k))
 
         const remote = new Map<number, Partial<Record<ListService, RemoteEntry>>>()
         for (const { service, entry } of remoteEntries) {
@@ -232,23 +282,27 @@ export class ListSync extends Context.Service<ListSync, {
         const pulled = pulls.length === 0 ? 0 : yield* library.applyAll(userId, pulls).pipe(Effect.orDie)
         let pushed = 0
         let pending = 0
-        for (const s of connected) {
-          const written = yield* api[s].push(lists[s]!.token, pushes[s], budget).pipe(Effect.mapError(failed(s)))
+        if (lists.mal) {
+          const written = yield* api.mal.push(lists.mal.token!, pushes.mal, budget).pipe(Effect.mapError(failed("mal")))
           pushed += written
-          pending += pushes[s].length - written
+          pending += pushes.mal.length - written
         }
+        // The browser sends these; a write that doesn't land shows up as a difference in the next sync.
+        const writes = lists.anilist ? aniListWrites(pushes.anilist) : []
+        if (lists.anilist) pushed += pushes.anilist.length
 
         for (const c of connections) {
           const mine = newlySkipped.filter((k) => k.startsWith(`${c.service}:`))
           yield* sql`UPDATE list_connection SET synced_at = now(), checked_at = now(), skipped = skipped || ${mine}::text[]
                      WHERE user_id::text = ${userId} AND service = ${c.service}`.pipe(Effect.orDie)
         }
-        return new ListSyncResult({ pulled, pushed, added, unmatched: unmatched.length, pending })
+        return done(new ListSyncResult({ pulled, pushed, added, unmatched: unmatched.length, pending }), writes)
       })
 
-      const sync = (userId: UserId) => syncMetered(userId, new Budget(REQUEST_BUDGET))
+      const sync = (userId: UserId, input: AniListInput) => syncMetered(userId, new Budget(REQUEST_BUDGET), input)
 
       const callback = Effect.fn("ListSync.callback")(function*(userId: UserId, service: ListService, code: string, state: string) {
+        if (service !== "mal") return yield* new ListFailed({ message: "AniList signs in in the browser. Try connecting again." })
         yield* requireConfigured(service)
         const [pending] = yield* sql<{ verifier: string }>`
           DELETE FROM list_oauth
@@ -256,14 +310,32 @@ export class ListSync extends Context.Service<ListSync, {
           RETURNING verifier`.pipe(Effect.orDie)
         if (!pending) return yield* new ListFailed({ message: `That ${NAME[service]} sign-in expired or was already used. Try connecting again.` })
         const budget = new Budget(REQUEST_BUDGET)
-        const tokens = yield* api[service].exchange(code, pending.verifier, budget).pipe(Effect.mapError(failed(service)))
-        const username = yield* api[service].username(tokens.accessToken, budget).pipe(Effect.orElseSucceed(() => null))
+        const tokens = yield* api.mal.exchange(code, pending.verifier, budget).pipe(Effect.mapError(failed(service)))
+        const username = yield* api.mal.username(tokens.accessToken, budget).pipe(Effect.orElseSucceed(() => null))
         yield* sql`
           INSERT INTO list_connection (user_id, service, username, access_token, refresh_token, expires_at)
           VALUES (${userId}::uuid, ${service}, ${username}, ${tokens.accessToken}, ${tokens.refreshToken}, ${tokens.expiresAt})
           ON CONFLICT (user_id, service) DO UPDATE SET username = EXCLUDED.username, access_token = EXCLUDED.access_token,
             refresh_token = EXCLUDED.refresh_token, expires_at = EXCLUDED.expires_at, skipped = '{}'`.pipe(Effect.orDie)
-        return yield* syncMetered(userId, budget)
+      })
+
+      const saveAniListToken = Effect.fn("ListSync.saveAniListToken")(function*(userId: UserId, accessToken: string, username: string, expiresIn: number | null) {
+        const expiresAt = expiresIn === null ? null : new Date(Date.now() + expiresIn * 1000)
+        yield* sql`
+          INSERT INTO list_connection (user_id, service, username, access_token, refresh_token, expires_at)
+          VALUES (${userId}::uuid, 'anilist', ${username}, ${accessToken}, NULL, ${expiresAt})
+          ON CONFLICT (user_id, service) DO UPDATE SET username = EXCLUDED.username, access_token = EXCLUDED.access_token,
+            refresh_token = NULL, expires_at = EXCLUDED.expires_at, skipped = '{}'`.pipe(Effect.orDie)
+      })
+
+      const aniListToken = Effect.fn("ListSync.aniListToken")(function*(userId: UserId) {
+        const [c] = yield* sql<{ access_token: string; username: string | null; expires_at: Date | null }>`
+          SELECT access_token, username, expires_at FROM list_connection WHERE user_id::text = ${userId} AND service = 'anilist'`.pipe(Effect.orDie)
+        if (!c) return yield* new ListFailed({ message: "Connect AniList first." })
+        if (c.expires_at !== null && new Date(c.expires_at).getTime() < Date.now()) {
+          return yield* new ListFailed({ message: "AniList sign-in expired. Connect AniList again." })
+        }
+        return { accessToken: c.access_token, username: c.username ?? "" }
       })
 
       const disconnect = Effect.fn("ListSync.disconnect")(function*(userId: UserId, service: ListService) {
@@ -272,21 +344,21 @@ export class ListSync extends Context.Service<ListSync, {
 
       const syncDue = Effect.fn("ListSync.syncDue")(function*(budget: number) {
         const due = yield* sql<{ user_id: string }>`
-          SELECT user_id::text FROM list_connection GROUP BY user_id ORDER BY min(checked_at) NULLS FIRST`.pipe(Effect.orDie)
+          SELECT user_id::text FROM list_connection WHERE service = 'mal' GROUP BY user_id ORDER BY min(checked_at) NULLS FIRST`.pipe(Effect.orDie)
         const meter = new Budget(budget)
         let users = 0
         for (const { user_id } of due) {
           if (meter.left < PER_USER_RESERVE) break
           const userId = user_id as UserId
           yield* sql`UPDATE list_connection SET checked_at = now() WHERE user_id::text = ${userId}`.pipe(Effect.orDie)
-          const r = yield* Effect.result(syncMetered(userId, meter))
+          const r = yield* Effect.result(syncMetered(userId, meter, null))
           if (Result.isFailure(r)) yield* Effect.logWarning(`list sync failed for ${userId}: ${r.failure.message}`)
           else users++
         }
         return { users, requests: meter.spent }
       })
 
-      return ListSync.of({ status, connect, callback, sync, disconnect, syncDue })
+      return ListSync.of({ status, connect, callback, saveAniListToken, aniListToken, sync, disconnect, syncDue })
     })
   )
 }

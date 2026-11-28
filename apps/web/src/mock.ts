@@ -15,6 +15,7 @@ import {
   Recommendation,
   Region,
   ListStatus,
+  ListSyncDone,
   ListSyncResult,
   TraktStatus,
   WatchOptions,
@@ -447,11 +448,15 @@ const ListsLive = HttpApiBuilder.group(MagpieApi, "lists", (handlers) =>
           })
         )
       ),
-    // Skips the service entirely: the mock sends the browser straight back to the callback route.
-    connect: ({ params }) => Effect.succeed({ url: `/${params.service}/callback?code=mock&state=mock` }),
-    callback: ({ params }) =>
-      Effect.sync(() => (listsConnected.add(params.service), new ListSyncResult({ pulled: 12, pushed: 4, added: 2, unmatched: 1, pending: 0 }))),
-    sync: () => Effect.succeed(new ListSyncResult({ pulled: 0, pushed: 0, added: 0, unmatched: 0, pending: 0 })),
+    // Skips the service entirely: the mock sends the browser straight back to the callback route. AniList's token comes back in
+    // the fragment; the browser then asks the real AniList who it belongs to, which fails for the mock token.
+    connect: ({ params }) =>
+      Effect.succeed({ url: params.service === "anilist" ? "/anilist/callback#access_token=mock&expires_in=3600" : "/mal/callback?code=mock&state=mock" }),
+    callback: ({ params }) => Effect.sync(() => void listsConnected.add(params.service)),
+    saveAniListToken: () => Effect.sync(() => void listsConnected.add("anilist")),
+    aniListToken: () => Effect.succeed({ accessToken: "mock", username: "magpie-fan" }),
+    sync: () =>
+      Effect.succeed(new ListSyncDone({ result: new ListSyncResult({ pulled: 12, pushed: 4, added: 2, unmatched: 1, pending: 0 }), anilistWrites: [] })),
     disconnect: ({ params }) => Effect.sync(() => void listsConnected.delete(params.service))
   })
 )

@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { fetchAniList, parseCsv, parseGoodreads, parseImdb, parseLetterboxd, parseMal } from "../src/Imports.ts"
+import { parseAniList, parseCsv, parseGoodreads, parseImdb, parseLetterboxd, parseMal } from "../src/Imports.ts"
 
 describe("parseCsv", () => {
   it("handles quoted commas, escaped quotes, CRLF and a BOM", () => {
@@ -78,24 +78,26 @@ describe("parseMal", () => {
   })
 })
 
-describe("fetchAniList", () => {
-  const reply = (status: number, body: unknown) =>
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })))
-  const failure = (username: string) => Effect.runPromise(Effect.flip(fetchAniList(username))).then((e) => e.message)
-  afterEach(() => vi.unstubAllGlobals())
+describe("parseAniList", () => {
+  const failure = (body: unknown, username: string) =>
+    Effect.runPromise(Effect.flip(parseAniList(JSON.stringify(body), username))).then((e) => e.message)
 
   it("passes on AniList's reason when it rejects the request", async () => {
-    reply(429, { data: null, errors: [{ message: "Too Many Requests.", status: 429 }] })
-    expect(await failure("MrPresident3293")).toBe("AniList refused the request: Too Many Requests. (HTTP 429)")
+    expect(await failure({ data: null, errors: [{ message: "Too Many Requests.", status: 429 }] }, "MrPresident3293"))
+      .toBe("AniList refused the request: Too Many Requests. (HTTP 429)")
   })
 
   it("says the user was not found when AniList has no such user", async () => {
-    reply(404, { errors: [{ message: "User not found", status: 404 }], data: { MediaListCollection: null } })
-    expect(await failure("nobody")).toBe('AniList user "nobody" not found or list is private')
+    expect(await failure({ errors: [{ message: "User not found", status: 404 }], data: { MediaListCollection: null } }, "nobody"))
+      .toBe('AniList user "nobody" not found or list is private')
+  })
+
+  it("rejects a reply that isn't JSON", async () => {
+    expect(await Effect.runPromise(Effect.flip(parseAniList("<html>", "someone"))).then((e) => e.message)).toBe("Unexpected reply from AniList")
   })
 
   it("reads list entries", async () => {
-    reply(200, {
+    const body = JSON.stringify({
       data: {
         MediaListCollection: {
           lists: [{
@@ -111,7 +113,7 @@ describe("fetchAniList", () => {
         }
       }
     })
-    expect(await Effect.runPromise(fetchAniList(" someone "))).toEqual([{
+    expect(await Effect.runPromise(parseAniList(body, "someone"))).toEqual([{
       key: "21",
       category: "anime",
       title: "Mushishi",

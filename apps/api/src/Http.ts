@@ -240,7 +240,10 @@ const ListsHandlers = HttpApiBuilder.group(
       status: () => Effect.flatMap(me, (u) => lists.status(u.id)),
       connect: ({ params }) => Effect.flatMap(me, (u) => lists.connect(u.id, params.service)),
       callback: ({ params, payload }) => Effect.flatMap(me, (u) => lists.callback(u.id, params.service, payload.code, payload.state)),
-      sync: () => Effect.flatMap(me, (u) => lists.sync(u.id)),
+      saveAniListToken: ({ payload }) =>
+        Effect.flatMap(me, (u) => lists.saveAniListToken(u.id, payload.accessToken, payload.username, payload.expiresIn)),
+      aniListToken: () => Effect.flatMap(me, (u) => lists.aniListToken(u.id)),
+      sync: ({ payload }) => Effect.flatMap(me, (u) => lists.sync(u.id, payload)),
       disconnect: ({ params }) => Effect.flatMap(me, (u) => lists.disconnect(u.id, params.service))
     })
   })

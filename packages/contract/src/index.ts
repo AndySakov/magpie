@@ -205,6 +205,43 @@ export class UserNotFound extends Schema.TaggedError<UserNotFound>()("UserNotFou
 export class ItemNotFound extends Schema.TaggedError<ItemNotFound>()("ItemNotFound", {}) {}
 export class ImportFailed extends Schema.TaggedError<ImportFailed>()("ImportFailed", { message: Schema.String }) {}
 export class TraktFailed extends Schema.TaggedError<TraktFailed>()("TraktFailed", { message: Schema.String }) {}
+// AniList blocks requests from Magpie's server, so the browser reads and writes AniList and hands the server what it read.
+export class ListSyncRequest extends Schema.Class<ListSyncRequest>("ListSyncRequest")({
+  // AniList's reply to ANILIST_QUERIES.myList, when AniList is connected.
+  anilist: Schema.optional(Schema.Unknown),
+  // AniList media for the MAL ids a previous reply asked for, from ANILIST_QUERIES.byMal.
+  media: Schema.optional(Schema.Array(Schema.Unknown))
+}) {}
+
+export class ListSyncDone extends Schema.TaggedClass<ListSyncDone>()("ListSyncDone", {
+  result: ListSyncResult,
+  // GraphQL mutations for the browser to send to AniList with the user's token.
+  anilistWrites: Schema.Array(Schema.String)
+}) {}
+
+// MAL titles the catalog lacks: look these MAL ids up on AniList and sync again with the media.
+export class ListSyncNeedsMedia extends Schema.TaggedClass<ListSyncNeedsMedia>()("ListSyncNeedsMedia", {
+  mal: Schema.Array(Schema.Number)
+}) {}
+
+export const ListSyncReply = Schema.Union([ListSyncDone, ListSyncNeedsMedia])
+export type ListSyncReply = typeof ListSyncReply.Type
+
+export const ANILIST_URL = "https://graphql.anilist.co"
+export const ANILIST_MEDIA_FIELDS = `id idMal title { romaji english } startDate { year } genres episodes format isAdult description(asHtml: false)
+  averageScore popularity coverImage { large } studios(isMain: true) { nodes { name } }`
+export const ANILIST_PAGE = 50
+export const ANILIST_QUERIES = {
+  viewer: "query { Viewer { id name } }",
+  // A public list by username, for the one-off import.
+  userList: `query ($u: String) { MediaListCollection(userName: $u, type: ANIME) { lists { entries {
+    mediaId score(format: POINT_10_DECIMAL) status progress updatedAt media { title { english romaji } seasonYear } } } } }`,
+  // The connected user's list, with enough of each title to add it to the catalog.
+  myList: `query ($u: String) { MediaListCollection(userName: $u, type: ANIME) { lists { entries {
+    mediaId status score(format: POINT_100) progress updatedAt media { ${ANILIST_MEDIA_FIELDS} } } } } }`,
+  byMal: `query ($mal: [Int]) { Page(perPage: ${ANILIST_PAGE}) { media(idMal_in: $mal, type: ANIME) { ${ANILIST_MEDIA_FIELDS} } } }`
+} as const
+
 export class ListFailed extends Schema.TaggedError<ListFailed>()("ListFailed", { message: Schema.String }) {}
 export class Unauthenticated extends Schema.TaggedError<Unauthenticated>()("Unauthenticated", {}) {}
 export class NotAdmin extends Schema.TaggedError<NotAdmin>()("NotAdmin", {}) {}
@@ -372,14 +409,23 @@ export class ListsGroup extends HttpApiGroup.make("lists")
       success: Schema.Struct({ url: Schema.String }),
       error: List
     }),
-    // Finishes sign-in with the code the service sent to /<service>/callback, then syncs.
+    // Finishes MAL sign-in with the code MAL sent to /mal/callback. The browser syncs next.
     HttpApiEndpoint.post("callback", "/me/lists/:service/callback", {
       params: { service: ListService },
       payload: Schema.Struct({ code: Schema.String, state: Schema.String }),
-      success: ListSyncResult,
+      success: Schema.Void,
       error: List
     }),
-    HttpApiEndpoint.post("sync", "/me/lists/sync", { success: ListSyncResult, error: List }),
+    // AniList signs in in the browser and hands the token here, so any of the user's devices can sync.
+    HttpApiEndpoint.post("saveAniListToken", "/me/lists/anilist/token", {
+      payload: Schema.Struct({ accessToken: Schema.String, username: Schema.String, expiresIn: Schema.NullOr(Schema.Number) }),
+      success: Schema.Void
+    }),
+    HttpApiEndpoint.get("aniListToken", "/me/lists/anilist/token", {
+      success: Schema.Struct({ accessToken: Schema.String, username: Schema.String }),
+      error: List
+    }),
+    HttpApiEndpoint.post("sync", "/me/lists/sync", { payload: ListSyncRequest, success: ListSyncReply, error: List }),
     HttpApiEndpoint.delete("disconnect", "/me/lists/:service", { params: { service: ListService }, success: Schema.Void })
   )
   .middleware(Authentication) {}

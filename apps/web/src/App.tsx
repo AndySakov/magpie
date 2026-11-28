@@ -3,6 +3,7 @@ import { Schema } from "effect"
 import { motion, MotionConfig } from "motion/react"
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import "./oauthReturn"
+import { syncListsIfDue } from "./anilist"
 import { api, ApiError, SIGNED_OUT, type PreferencesInput } from "./api"
 import { Deck } from "./screens/Deck"
 import { Imports } from "./screens/Imports"
@@ -166,6 +167,9 @@ export function App() {
 
 function Main({ hoardPulse }: { hoardPulse: number }) {
   const [tab, setTab] = useTab()
+  useEffect(() => {
+    syncListsIfDue().catch((e: Error) => console.warn("AniList sync failed", e.message))
+  }, [])
   return (
     <div className="app">
       <div hidden={tab !== "deck"}>

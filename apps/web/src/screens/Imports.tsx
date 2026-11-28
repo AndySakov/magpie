@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "motion/react"
 import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react"
 import { api } from "../api"
 import { readExports } from "../exports"
+import { connectAniList, finishAniList, importAniList, syncLists } from "../anilist"
 import { takeOAuthReturn } from "../oauthReturn"
 import { Art, Icon, STATUS_LABEL, metaLine } from "../ui"
 
@@ -141,7 +142,7 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
     e.preventDefault()
     const name = username.trim()
     if (!name) return
-    enqueue("anilist", `@${name}`, name)
+    enqueueRun("anilist", `@${name}`, () => importAniList(name))
     setUsername("")
   }
 
@@ -157,9 +158,16 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
     const back = takeOAuthReturn()
     if (back && "error" in back) fail(back.provider, "Connect", back.error)
     else if (back?.provider === "trakt") enqueueRun("trakt", "First sync", () => api.traktCallback(back.code, back.state), refreshTrakt)
-    else if (back) {
-      const service = back.provider
-      enqueueSync(service, "First sync", () => api.listCallback(service, back.code, back.state), refreshLists)
+    else if (back && "token" in back) {
+      enqueueSync("anilist", "First sync", async () => {
+        await finishAniList(back.token, back.expiresIn, back.state)
+        return syncLists(await api.listStatus())
+      }, refreshLists)
+    } else if (back?.provider === "mal") {
+      enqueueSync("mal", "First sync", async () => {
+        await api.listCallback("mal", back.code, back.state)
+        return syncLists(await api.listStatus())
+      }, refreshLists)
     }
     if (back?.provider !== "trakt") refreshTrakt()
     if (back?.provider !== "mal" && back?.provider !== "anilist") refreshLists()
@@ -168,7 +176,8 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
   const connectList = async (service: ListService) => {
     setListBusy(true)
     try {
-      location.assign((await api.listConnect(service)).url)
+      if (service === "anilist") await connectAniList()
+      else location.assign((await api.listConnect(service)).url)
     } catch (e) {
       setListBusy(false)
       fail(service, "Connect", (e as Error).message)
@@ -300,7 +309,7 @@ export function Imports({ embedded = false }: { embedded?: boolean }) {
           </span>
           {l.connected ? (
             <>
-              <button type="button" className="btn" disabled={listBusy} onClick={() => enqueueSync(l.service, "Sync now", api.listSync, refreshLists)}>
+              <button type="button" className="btn" disabled={listBusy} onClick={() => enqueueSync(l.service, "Sync now", () => syncLists(lists), refreshLists)}>
                 Sync
               </button>
               <button type="button" className="btn btn-quiet" disabled={listBusy} onClick={() => void disconnectList(l.service)}>
