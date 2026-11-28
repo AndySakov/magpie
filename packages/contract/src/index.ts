@@ -238,7 +238,7 @@ export const ANILIST_QUERIES = {
     mediaId score(format: POINT_10_DECIMAL) status progress updatedAt media { title { english romaji } seasonYear } } } } }`,
   // The connected user's list, with enough of each title to add it to the catalog.
   myList: `query ($u: String) { MediaListCollection(userName: $u, type: ANIME) { lists { entries {
-    mediaId status score(format: POINT_100) progress updatedAt media { ${ANILIST_MEDIA_FIELDS} } } } } }`,
+    id mediaId status score(format: POINT_100) progress updatedAt media { ${ANILIST_MEDIA_FIELDS} } } } } }`,
   // "Search further" for anime, run by the browser since AniList blocks Magpie's server.
   search: `query ($q: String) { Page(perPage: 8) { media(search: $q, type: ANIME, sort: SEARCH_MATCH) { ${ANILIST_MEDIA_FIELDS} } } }`,
   byMal: `query ($mal: [Int]) { Page(perPage: ${ANILIST_PAGE}) { media(idMal_in: $mal, type: ANIME) { ${ANILIST_MEDIA_FIELDS} } } }`

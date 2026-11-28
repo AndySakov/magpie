@@ -53,29 +53,44 @@ const same = (a: ListState, b: ListState) =>
 export interface Plan {
   readonly pull: { readonly from: ListService; readonly state: ListState } | null
   readonly push: ReadonlyArray<ListService>
+  /** Lists to delete the title from. */
+  readonly remove: ReadonlyArray<ListService>
   readonly state: ListState | null
 }
 
 /**
  * Three-way merge for one title. The most recently edited copy wins, Magpie on a tie. Magpie takes it when it came from a
  * list, and every linked list that differs gets it written. Only titles with a status are written anywhere.
+ *
+ * A local state without a status is a removal from Magpie, dated when it happened. When it wins, the title is deleted from
+ * the lists that have it, as long as each was connected at the time: removing a title never reaches back to a list that
+ * was connected later.
  */
 export const reconcile = (
   local: ListState | null,
   remotes: Partial<Record<ListService, ListState>>,
-  linked: ReadonlyArray<ListService>
+  linked: ReadonlyArray<ListService>,
+  connectedAt: Partial<Record<ListService, Date>> = {}
 ): Plan => {
   let winner: { readonly from: ListService | "magpie"; readonly state: ListState } | null = local ? { from: "magpie", state: local } : null
   for (const s of SERVICES) {
     const r = remotes[s]
     if (r && (!winner || r.updatedAt.getTime() > winner.state.updatedAt.getTime())) winner = { from: s, state: r }
   }
-  if (!winner || winner.state.status === null) return { pull: null, push: [], state: null }
+  if (!winner) return { pull: null, push: [], remove: [], state: null }
+  if (winner.state.status === null) {
+    const removedAt = winner.state.updatedAt.getTime()
+    const remove = winner.from === "magpie"
+      ? linked.filter((s) => remotes[s] && connectedAt[s] !== undefined && connectedAt[s]!.getTime() <= removedAt)
+      : []
+    return { pull: null, push: [], remove, state: null }
+  }
   const w = winner.state
   const from = winner.from
   return {
     pull: from !== "magpie" && (!local || !same(local, w)) ? { from, state: w } : null,
     push: linked.filter((s) => s !== from && (!remotes[s] || !same(remotes[s]!, w))),
+    remove: [],
     state: w
   }
 }
@@ -94,6 +109,7 @@ interface Connection {
   readonly refresh_token: string | null
   readonly expires_at: Date | null
   readonly skipped: ReadonlyArray<string>
+  readonly connected_at: Date
 }
 
 export class ListSync extends Context.Service<ListSync, {
@@ -167,7 +183,7 @@ export class ListSync extends Context.Service<ListSync, {
       const syncMetered = Effect.fn("ListSync.sync")(function*(userId: UserId, budget: Budget, input: AniListInput | null) {
         const done = (result: ListSyncResult, anilistWrites: ReadonlyArray<string> = []) => new ListSyncDone({ result, anilistWrites })
         const connections = (yield* sql<Connection>`
-          SELECT service, access_token, refresh_token, expires_at, skipped FROM list_connection
+          SELECT service, access_token, refresh_token, expires_at, skipped, connected_at FROM list_connection
           WHERE user_id::text = ${userId}`.pipe(Effect.orDie))
           .filter((c) => api[c.service].configured && (c.service === "mal" || input?.anilist !== undefined))
         if (connections.length === 0) return done(new ListSyncResult({ pulled: 0, pushed: 0, added: 0, unmatched: 0, pending: 0 }))
@@ -237,10 +253,19 @@ export class ListSync extends Context.Service<ListSync, {
           remote.set(itemId, slot)
         }
 
-        const local = yield* sql<{ item_id: number; status: Status; rating: number | null; progress: number | null; updated_at: Date }>`
-          SELECT ui.item_id::int AS item_id, ui.status::text AS status, ui.rating, ui.progress, ui.updated_at
+        // Titles with a status, and titles removed from Magpie, dated by the removal. A title without a status that was
+        // never removed (swiped in the deck) has nothing to say to the lists.
+        const local = yield* sql<{ item_id: number; status: Status | null; rating: number | null; progress: number | null; updated_at: Date }>`
+          SELECT ui.item_id::int AS item_id, ui.status::text AS status, ui.rating, ui.progress,
+                 CASE WHEN ui.status IS NULL THEN r.occurred_at ELSE ui.updated_at END AS updated_at
           FROM user_item ui JOIN item i ON i.id = ui.item_id
-          WHERE ui.user_id::text = ${userId} AND i.category = 'anime' AND ui.status IS NOT NULL`.pipe(Effect.orDie)
+          LEFT JOIN LATERAL (
+            SELECT e.status, e.occurred_at FROM event e
+            WHERE e.user_id = ui.user_id AND e.item_id = ui.item_id AND e.kind = 'status'
+            ORDER BY e.occurred_at DESC LIMIT 1
+          ) r ON ui.status IS NULL
+          WHERE ui.user_id::text = ${userId} AND i.category = 'anime'
+            AND (ui.status IS NOT NULL OR (r.occurred_at IS NOT NULL AND r.status IS NULL))`.pipe(Effect.orDie)
         const localById = new Map(local.map((l) => [l.item_id, {
           status: l.status, rating: l.rating, progress: l.progress, updatedAt: new Date(l.updated_at)
         } satisfies ListState]))
@@ -257,12 +282,14 @@ export class ListSync extends Context.Service<ListSync, {
 
         const pulls: Array<Entry> = []
         const pushes: Record<ListService, Array<{ id: number; state: ListState }>> = { mal: [], anilist: [] }
+        const removals: Record<ListService, Array<RemoteEntry>> = { mal: [], anilist: [] }
+        const connectedAt = Object.fromEntries(connections.map((c) => [c.service, new Date(c.connected_at)])) as Partial<Record<ListService, Date>>
         for (const itemId of itemIds) {
           const slot = remote.get(itemId) ?? {}
           const own = serviceIds.get(itemId) ?? {}
           const remoteStates: Partial<Record<ListService, ListState>> = {}
           for (const s of SERVICES) if (slot[s]) remoteStates[s] = slot[s]!.state
-          const plan = reconcile(localById.get(itemId) ?? null, remoteStates, connected.filter((s) => own[s] !== undefined || slot[s]))
+          const plan = reconcile(localById.get(itemId) ?? null, remoteStates, connected.filter((s) => own[s] !== undefined || slot[s]), connectedAt)
           if (plan.pull) {
             const e = slot[plan.pull.from]!
             pulls.push({
@@ -277,6 +304,7 @@ export class ListSync extends Context.Service<ListSync, {
             })
           }
           for (const s of plan.push) pushes[s].push({ id: slot[s]?.id ?? own[s]!, state: plan.state! })
+          for (const s of plan.remove) removals[s].push(slot[s]!)
         }
 
         const pulled = pulls.length === 0 ? 0 : yield* library.applyAll(userId, pulls).pipe(Effect.orDie)
@@ -284,12 +312,14 @@ export class ListSync extends Context.Service<ListSync, {
         let pending = 0
         if (lists.mal) {
           const written = yield* api.mal.push(lists.mal.token!, pushes.mal, budget).pipe(Effect.mapError(failed("mal")))
-          pushed += written
-          pending += pushes.mal.length - written
+          const removed = yield* api.mal.remove(lists.mal.token!, removals.mal.map((e) => e.id), budget).pipe(Effect.mapError(failed("mal")))
+          pushed += written + removed
+          pending += pushes.mal.length - written + removals.mal.length - removed
         }
         // The browser sends these; a write that doesn't land shows up as a difference in the next sync.
-        const writes = lists.anilist ? aniListWrites(pushes.anilist) : []
-        if (lists.anilist) pushed += pushes.anilist.length
+        const aniListRemovals = removals.anilist.flatMap((e) => (e.entryId === undefined ? [] : [e.entryId]))
+        const writes = lists.anilist ? aniListWrites(pushes.anilist, aniListRemovals) : []
+        if (lists.anilist) pushed += pushes.anilist.length + aniListRemovals.length
 
         for (const c of connections) {
           const mine = newlySkipped.filter((k) => k.startsWith(`${c.service}:`))

@@ -55,8 +55,20 @@ const malClient: ListClient = {
         written++
       }
       return written
+    }),
+  remove: (_token, ids, budget: Budget) =>
+    Effect.gen(function*() {
+      for (const id of ids) {
+        yield* budget.take
+        remote.mal.delete(id)
+        writes.mal.push(`${id}=removed`)
+      }
+      return ids.length
     })
 }
+
+// AniList list entry ids, kept apart from media ids so a mix-up shows.
+const ENTRY = 100_000_000
 
 const TO_ANILIST = { want: "PLANNING", in_progress: "CURRENT", finished: "COMPLETED", dropped: "DROPPED" } as const
 const FROM_ANILIST: Record<string, ListState["status"]> = { PLANNING: "want", CURRENT: "in_progress", COMPLETED: "finished", DROPPED: "dropped" }
@@ -67,6 +79,7 @@ const aniListReply = () => ({
     MediaListCollection: {
       lists: [{
         entries: [...remote.anilist.values()].map((e) => ({
+          id: ENTRY + e.id,
           mediaId: e.id,
           status: e.state.status ? TO_ANILIST[e.state.status] : null,
           score: (e.state.rating ?? 0) * 20,
@@ -81,6 +94,11 @@ const aniListReply = () => ({
 
 // What the browser does with the mutations the server hands back.
 const sendToAniList = (mutation: string) => {
+  for (const m of mutation.matchAll(/DeleteMediaListEntry\(id: (\d+)\)/g)) {
+    const id = Number(m[1]) - ENTRY
+    remote.anilist.delete(id)
+    writes.anilist.push(`${id}=removed`)
+  }
   for (const m of mutation.matchAll(/SaveMediaListEntry\(mediaId: (\d+)(?:, status: (\w+))?, scoreRaw: (\d+), progress: (\d+)\)/g)) {
     const id = Number(m[1])
     const state: ListState = {
@@ -256,5 +274,59 @@ run("list sync", () => {
   it("ignores media the browser sends for titles the sync didn't ask about", async () => {
     await isolated(({ lists, userId }) => browserSync(lists, userId, { extraMedia: [{ id: 424242, idMal: 434343 }, { id: 777, idMal: UNKNOWN_MAL }] }))
     expect(enriched).toEqual([[NEW_ANILIST, 777]])
+  })
+
+  it("a title removed in Magpie comes off both lists, once", async () => {
+    const [rows, third] = await isolated(({ lists, library, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* browserSync(lists, userId)
+        writes = { mal: [], anilist: [] }
+        yield* library.update(userId, (yield* itemId(sql, BROTHERHOOD)) as never, { status: null } as never)
+        yield* browserSync(lists, userId)
+        const after = writes
+        writes = { mal: [], anilist: [] }
+        yield* browserSync(lists, userId)
+        return [{ after, rows: yield* shelf(sql, userId) }, writes] as const
+      }))
+    expect(rows.after).toEqual({ mal: [`${BROTHERHOOD}=removed`], anilist: [`${BROTHERHOOD}=removed`] })
+    expect(rows.rows).toContain("Fullmetal Alchemist: Brotherhood:-:-:-")
+    expect(third).toEqual({ mal: [], anilist: [] })
+  })
+
+  it("a title swiped away in the deck, never on the shelf, stays on the lists", async () => {
+    const rows = await isolated(({ lists, library, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* library.apply(userId, (yield* itemId(sql, DEATH_NOTE)) as never, { interest: -1 })
+        yield* browserSync(lists, userId)
+        return yield* shelf(sql, userId)
+      }))
+    expect(writes.mal.filter((w) => w.endsWith("=removed"))).toEqual([])
+    expect(rows).toContain("Death Note:in_progress:-:5")
+  })
+
+  it("a list edit after the removal brings the title back", async () => {
+    const rows = await isolated(({ lists, library, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* browserSync(lists, userId)
+        yield* library.update(userId, (yield* itemId(sql, BROTHERHOOD)) as never, { status: null } as never)
+        remote.mal.set(BROTHERHOOD, entry(BROTHERHOOD, "in_progress", null, 7, new Date(Date.now() + 60_000).toISOString()))
+        writes = { mal: [], anilist: [] }
+        yield* browserSync(lists, userId)
+        return yield* shelf(sql, userId)
+      }))
+    expect(rows).toContain("Fullmetal Alchemist: Brotherhood:in_progress:-:7")
+    expect(writes).toEqual({ mal: [], anilist: [`${BROTHERHOOD}=in_progress:-:7`] })
+  })
+
+  it("a removal doesn't reach a list connected after it", async () => {
+    await isolated(({ lists, library, sql, userId }) =>
+      Effect.gen(function*() {
+        yield* browserSync(lists, userId)
+        yield* library.update(userId, (yield* itemId(sql, BROTHERHOOD)) as never, { status: null } as never)
+        yield* sql`UPDATE list_connection SET connected_at = now() + interval '1 day' WHERE user_id::text = ${userId} AND service = 'mal'`
+        writes = { mal: [], anilist: [] }
+        yield* browserSync(lists, userId)
+      }))
+    expect(writes).toEqual({ mal: [], anilist: [`${BROTHERHOOD}=removed`] })
   })
 })
