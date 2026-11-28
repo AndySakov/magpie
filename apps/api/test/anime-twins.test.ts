@@ -173,9 +173,11 @@ run("merge_anime_twins", () => {
       const entries = (n: number) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ mal_id: i + 1, themoviedb_id: { movie: i + 1 } })))
       yield* sql`DELETE FROM anime_id_map`
       yield* sql`SELECT load_anime_id_map(${entries(10)}, 'v1')`
-      const shrunk = yield* sql`SELECT load_anime_id_map(${entries(5)}, 'v2')`.pipe(Effect.flip, Effect.map((e) => String(e.cause)))
-      return shrunk.includes("5 links where there were 10")
+      const refused = yield* sql.withTransaction(sql`SELECT load_anime_id_map(${entries(5)}, 'v2')`).pipe(Effect.flip, Effect.as(true))
+      const [kept] = yield* sql<{ links: number; etag: string }>`
+        SELECT (SELECT count(*)::int FROM anime_id_map) AS links, (SELECT etag FROM anime_id_map_source) AS etag`
+      return { refused, ...kept }
     }))
-    expect(result).toBe(true)
+    expect(result).toEqual({ refused: true, links: 10, etag: "v1" })
   })
 })
