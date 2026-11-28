@@ -26,6 +26,9 @@ export type ProviderEntry = typeof ProviderEntry.Type
 const Regions = Schema.Struct({ results: Schema.Array(Schema.Struct({ iso_3166_1: Schema.String, english_name: Schema.String })) })
 const Providers = Schema.Struct({ results: Schema.Array(ProviderEntry) })
 const ItemProviders = Schema.Struct({ results: Schema.Record(Schema.String, RegionOffers) })
+const TvSeasons = Schema.Struct({
+  seasons: Schema.optional(Schema.Array(Schema.Struct({ season_number: Schema.Number, episode_count: Schema.NullOr(Schema.Number) })))
+})
 const Discover = Schema.Struct({ total_pages: Schema.Number, results: Schema.Array(Schema.Struct({ id: Schema.Number })) })
 
 const HOUR = 3600
@@ -61,6 +64,8 @@ export class Tmdb extends Context.Service<Tmdb, {
   offers(media: Media, tmdbId: string): Effect.Effect<Readonly<Record<string, RegionOffers>>, TmdbError>
   /** One page of titles streaming (subscription, free or ads) on a provider in a region, most popular first. */
   discover(media: Media, region: string, providerId: number, page: number): Effect.Effect<{ readonly totalPages: number; readonly ids: ReadonlyArray<number> }, TmdbError>
+  /** Episodes per season of a show, specials (season 0) and empty seasons left out. */
+  seasons(tmdbId: string): Effect.Effect<ReadonlyArray<{ readonly number: number; readonly episodes: number }>, TmdbError>
 }>()("magpie/Tmdb") {
   static readonly layer = Layer.effect(
     Tmdb,
@@ -116,7 +121,17 @@ export class Tmdb extends Context.Service<Tmdb, {
           page: String(page)
         }).pipe(Effect.map((r) => ({ totalPages: Math.min(r.total_pages, MAX_DISCOVER_PAGE), ids: r.results.map((x) => x.id) })))
 
-      return Tmdb.of({ regions, providers, offers, discover })
+      const seasons = (tmdbId: string) =>
+        get(TvSeasons, `/tv/${tmdbId}`, {}, DAY).pipe(
+          Effect.map((r) =>
+            (r.seasons ?? [])
+              .filter((s) => s.season_number > 0 && (s.episode_count ?? 0) > 0)
+              .map((s) => ({ number: s.season_number, episodes: s.episode_count! }))
+              .sort((a, b) => a.number - b.number)
+          )
+        )
+
+      return Tmdb.of({ regions, providers, offers, discover, seasons })
     })
   )
 }

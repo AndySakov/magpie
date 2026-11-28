@@ -1,9 +1,10 @@
-import { CATEGORIES, type Category, type ItemId, type Status, type UserItem } from "@magpie/contract"
+import { CATEGORIES, type Category, type ItemId, type Season, type Status, type UserItem } from "@magpie/contract"
 import { AnimatePresence, motion } from "motion/react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { api } from "../api"
 import { AddToLibrary } from "../components/AddToLibrary"
 import { WhereToWatch } from "../components/WhereToWatch"
+import { lastWatched, seasonState, tapSeason, totalEpisodes } from "../seasons"
 import { Art, CATEGORY_LABEL, Icon, Seg, STATUSES, Stars, Toast, metaLine } from "../ui"
 
 type Patch = { status?: Status | null; rating?: number | null; progress?: number | null }
@@ -20,6 +21,28 @@ const SHORT: Record<Status, string> = { want: "Want", in_progress: "On it", fini
 const statusColor = (s: Status) => `var(--st-${s})`
 const unitOf = (row: UserItem) =>
   row.item.lengthUnit === "episodes" ? "ep" : row.item.lengthUnit === "pages" ? "pp" : null
+const seasonsCache = new Map<ItemId, Promise<ReadonlyArray<Season>>>()
+
+const useSeasons = (itemId: ItemId, enabled: boolean) => {
+  const [seasons, setSeasons] = useState<ReadonlyArray<Season> | null>(null)
+  useEffect(() => {
+    if (!enabled) return
+    let live = true
+    let load = seasonsCache.get(itemId)
+    if (!load) {
+      load = api.seasons(itemId)
+      seasonsCache.set(itemId, load)
+      load.catch(() => seasonsCache.delete(itemId))
+    }
+    // Without seasons the episode stepper still works, so a failed lookup only hides the season buttons.
+    load.then((s) => live && setSeasons(s), () => undefined)
+    return () => {
+      live = false
+    }
+  }, [itemId, enabled])
+  return seasons
+}
+
 const previous = (row: UserItem, patch: Patch): Patch =>
   Object.fromEntries(Object.keys(patch).map((k) => [k, row[k as keyof Patch]]))
 
@@ -215,6 +238,11 @@ export function Library({ onGoToDeck }: { onGoToDeck: () => void }) {
                   open={open === row.item.id}
                   onToggle={() => setOpen((o) => (o === row.item.id ? null : row.item.id))}
                   onPatch={(p) => patchRow(row, p)}
+                  onEpisodes={(n) =>
+                    setRows((all) =>
+                      all?.map((r) => (r.item.id === row.item.id && r.item.lengthValue !== n ? ({ ...r, item: { ...r.item, lengthValue: n } } as UserItem) : r))
+                        ?? all
+                    )}
                 />
               </motion.li>
             ))}
@@ -261,15 +289,33 @@ function Row({
   row,
   open,
   onToggle,
-  onPatch
+  onPatch,
+  onEpisodes
 }: {
   row: UserItem
   open: boolean
   onToggle: () => void
   onPatch: (p: Patch) => void
+  /** The show's episode count from its seasons, which can be newer than the catalog's. */
+  onEpisodes: (episodes: number) => void
 }) {
   const { item } = row
   const unit = unitOf(row)
+  const seasons = useSeasons(item.id, open && item.category === "tv" && unit === "ep")
+  useEffect(() => {
+    if (seasons && seasons.length > 0) onEpisodes(totalEpisodes(seasons))
+  }, [seasons])
+  const watched = row.progress ?? 0
+  const at = seasons ? lastWatched(seasons, watched) : null
+  const markSeasons = (progress: number) => {
+    const total = totalEpisodes(seasons!)
+    const status = progress >= total
+      ? "finished"
+      : row.status === "finished" || (progress > 0 && (row.status === "want" || row.status === null))
+      ? "in_progress"
+      : row.status
+    onPatch(status !== row.status ? { progress, status } : { progress })
+  }
   return (
     <>
       <button type="button" className="wl-head" aria-expanded={open} onClick={onToggle}>
@@ -311,6 +357,31 @@ function Row({
                 <span className="field-label">Your rating</span>
                 <Stars value={row.rating} onChange={(v) => onPatch({ rating: v })} label={`Rate ${item.title}`} />
               </div>
+              {seasons && seasons.length > 0 && (
+                <div className="wl-seasons">
+                  <div className="wl-detail-row">
+                    <span className="field-label">Seasons watched</span>
+                    {at && <span className="wl-season-at">Up to S{at.season} E{at.episode}</span>}
+                  </div>
+                  <div className="chips" role="group" aria-label={`Seasons of ${item.title} watched`}>
+                    {seasons.map((s, i) => {
+                      const state = seasonState(seasons, watched, i)
+                      return (
+                        <button
+                          key={s.number}
+                          type="button"
+                          className={`chip season-chip${state === "partial" ? " partial" : ""}`}
+                          aria-pressed={state === "watched"}
+                          aria-label={`Season ${s.number}, ${s.episodes} episodes, ${state === "watched" ? "watched" : state === "partial" ? "partly watched" : "not watched"}`}
+                          onClick={() => markSeasons(tapSeason(seasons, watched, i))}
+                        >
+                          S{s.number}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
               {unit && row.status !== "want" && (
                 <div className="wl-detail-row">
                   <span className="field-label">{unit === "ep" ? "Episodes watched" : "Pages read"}</span>
