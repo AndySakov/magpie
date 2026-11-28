@@ -5,6 +5,12 @@ export default Effect.gen(function*() {
   const sql = yield* SqlClient.SqlClient
   // TMDB files Japanese animation as films and TV, so a title like Spirited Away also exists as anime. Each such film or show
   // is folded into its anime entry, or becomes anime when there is none. The hourly sweep runs this again for new titles.
+  // Titles compare without case, accents, spaces or punctuation: "Hell's Paradise" is "Hell’s Paradise", "Parasyte: The Maxim"
+  // is "Parasyte -the maxim-". A title in Japanese script keys to '' and never matches.
+  yield* sql.unsafe(`
+    CREATE OR REPLACE FUNCTION anime_title_key(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+      SELECT COALESCE(regexp_replace(lower(unaccent(t)), '[^a-z0-9]+', '', 'g'), '')
+    $$`)
   yield* sql.unsafe(`
     CREATE OR REPLACE FUNCTION merge_anime_twins(OUT merged int, OUT refiled int) LANGUAGE plpgsql AS $$
     BEGIN
@@ -20,11 +26,11 @@ export default Effect.gen(function*() {
         WHERE category IN ('movie', 'tv') AND language = 'ja' AND 'animation' = ANY (genres)
       ),
       dup_key AS (
-        SELECT d.*, k FROM dup d, unnest(ARRAY[lower(d.title), lower(d.original_title)]) AS k WHERE k IS NOT NULL
+        SELECT d.*, anime_title_key(t) AS k FROM dup d, unnest(ARRAY[d.title, d.original_title]) AS t WHERE anime_title_key(t) <> ''
       ),
       anime_key AS (
-        SELECT a.id, a.title, a.year, a.meta, a.popularity, k FROM item a, unnest(ARRAY[lower(a.title), lower(a.original_title)]) AS k
-        WHERE a.category = 'anime' AND k IS NOT NULL
+        SELECT a.id, a.title, a.year, a.meta, a.popularity, anime_title_key(t) AS k FROM item a, unnest(ARRAY[a.title, a.original_title]) AS t
+        WHERE a.category = 'anime' AND anime_title_key(t) <> ''
       )
       SELECT DISTINCT ON (d.id) d.id AS dup, a.id AS twin
       FROM dup_key d JOIN anime_key a ON a.k = d.k

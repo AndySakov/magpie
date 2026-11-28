@@ -39,6 +39,8 @@ run("merge_anime_twins", () => {
       const filmDup = yield* item("movie", "zz twin film", 2013, "ja", ["animation"])
       const sameNameFilm = yield* item("movie", "Zz Twin Show", 2010, "ja", ["animation"])
       const liveAction = yield* item("movie", "Zz Twin Film", 2012, "en", ["animation"])
+      const curly = yield* item("anime", "Zz Hell’s Twin: The Show", 2023, "ja", ["action"], "TV")
+      const straight = yield* item("tv", "Zz Hell's Twin - the show", 2023, "ja", ["animation"])
 
       yield* sql`INSERT INTO item_external_id (source, external_id, item_id) VALUES ('tmdb_tv', 'zz-1', ${showDup}), ('imdb', 'ttzz1', ${showDup})`
       const [u] = yield* sql<{ id: string }>`INSERT INTO app_user (name) VALUES ('anime-twins-test') RETURNING id::text`
@@ -49,8 +51,11 @@ run("merge_anime_twins", () => {
       yield* sql`INSERT INTO ml_rating (ml_user, item_id, rating) VALUES (1, ${film}, 4), (1, ${filmDup}, 2), (2, ${filmDup}, 5)`
 
       const [counts] = yield* sql<{ merged: number; refiled: number }>`SELECT * FROM merge_anime_twins()`
-      const ids = [show, film, showDup, filmDup, sameNameFilm, liveAction]
-      const name = new Map([[show, "show"], [film, "film"], [showDup, "showDup"], [filmDup, "filmDup"], [sameNameFilm, "sameNameFilm"], [liveAction, "liveAction"]])
+      const ids = [show, film, showDup, filmDup, sameNameFilm, liveAction, curly, straight]
+      const name = new Map([
+        [show, "show"], [film, "film"], [showDup, "showDup"], [filmDup, "filmDup"], [sameNameFilm, "sameNameFilm"], [liveAction, "liveAction"],
+        [curly, "curly"], [straight, "straight"]
+      ])
       const items = yield* sql<{ id: number; category: string }>`SELECT id::int AS id, category::text FROM item WHERE id = ANY(${ids}::bigint[]) ORDER BY id`
       const external = yield* sql<{ source: string; item_id: number }>`
         SELECT source, item_id::int FROM item_external_id WHERE external_id IN ('zz-1', 'ttzz1') ORDER BY source`
@@ -69,8 +74,8 @@ run("merge_anime_twins", () => {
       }
     }))
     expect(result).toEqual({
-      counts: { merged: 2, refiled: 1 },
-      items: ["show:anime", "film:anime", "sameNameFilm:anime", "liveAction:movie"],
+      counts: { merged: 3, refiled: 1 },
+      items: ["show:anime", "film:anime", "sameNameFilm:anime", "liveAction:movie", "curly:anime"],
       external: ["imdb:show", "tmdb_tv:show"],
       library: ["show:finished", "film:in_progress"],
       events: ["show"],
